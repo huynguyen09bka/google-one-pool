@@ -20,14 +20,15 @@ Công cụ quản lý pool nhiều tài khoản **Google AI Pro / Ultra** (3–1
 - **Bảo mật AES-256-GCM**:
   - Mã hóa kho phiên `agy-sessions` trên đĩa bằng 1 master key 256-bit lưu trong macOS Keychain (`gpool agy-encrypt`), gắn AAD theo alias chống tráo file.
   - Backup mã hóa di động (`scrypt` + `AES-256-GCM`) giúp chuyển cả metadata + toàn bộ phiên `agy` sang máy Mac khác an toàn.
-- **Auto-Onboard 1/N (`gpool agy-onboard`)**: Tự bắt link OAuth Google mở vào đúng Chrome profile và tự động capture (mã hóa) ngay khi đăng nhập xong.
+- **Nhập nhanh (`gpool agy-onboard a@gmail.com b@gmail.com`)**: Tự chạy `agy login` cho từng acc, mở đúng Chrome profile, bấm Allow là lưu phiên (mã hóa).
+- **Chuyển nhanh (`gpool u pro2`)**: Đổi acc `agy` bằng vài chữ, số `#`, hoặc `-` để quay lại acc trước.
 - **Thống kê hiệu suất 7 ngày (`gpool stats`)**: Biểu đồ lượt switch, nạp `agy`, đụng quota và độ phủ mã hóa trên CLI, TUI, Web Dashboard và MCP.
 
 ---
 
 ## Nguyên tắc an toàn & chính thống
 
-- **Luồng chính thống**: Không đọc `Cookies`, `Login Data` hay giải mã `os_crypt` của Chrome; không vượt CAPTCHA/2FA. Với `agy`, `gpool` chỉ đọc/ghi đúng 1 mục Keychain chính thống `gemini`:`antigravity` qua `/usr/bin/security` theo lệnh người dùng.
+- **Luồng chính thống**: Không đọc `Cookies`, `Login Data` hay giải mã `os_crypt` của Chrome; không vượt CAPTCHA/2FA. Với `agy`, `gpool` chỉ đọc/ghi đúng 1 mục Keychain chính thống `gemini`:`antigravity-unified` (hoặc `antigravity` với `agy` bản cũ) qua `/usr/bin/security` theo lệnh người dùng.
 - **Không bao giờ xóa Chrome profile gốc**: Xóa tài khoản chế độ `linked` chỉ gỡ khỏi pool, tuyệt đối không đụng vào thư mục Chrome gốc.
 - **Nội bộ & riêng tư**: Server HTTP chỉ lắng nghe trên `127.0.0.1:47891` kèm kiểm tra `Host` & `Origin` chống CSRF. Thư mục `~/.google-one-pool` (`0700`), SQLite (`0600`), snapshot (`0600`, AES-256-GCM).
 
@@ -69,14 +70,16 @@ gpool add pro1 acc1@example.com --tags pro,chinh --renewal 2026-12-31
 Lần đầu cho các acc mới:
 
 ```bash
-gpool agy-onboard             # Wizard 1/N tự bắt OAuth + tự capture mã hóa
-# Hoặc capture thủ công sau khi đăng nhập agy:
-gpool agy-capture pro1
+gpool agy-capture                            # Lưu acc agy đang dùng (tự thêm vào pool)
+gpool agy-onboard a@gmail.com b@gmail.com    # Thêm acc khác: chỉ cần bấm Allow trên Chrome
+gpool agy-onboard                            # Hoặc đăng nhập mọi acc trong pool chưa có phiên
 ```
 
 Sử dụng hằng ngày (**không dùng `/logout`** để đổi acc vì sẽ thu hồi refresh token — chỉ cần đóng `agy` rồi xoay):
 
 ```bash
+gpool u                                     # Chọn acc (hoặc: gpool u pro2, gpool u -)
+gpool u pro2 --run                          # Đổi acc rồi mở agy luôn
 gpool agy                                   # Chạy agy có khóa agy.lock + tự chọn acc sẵn sàng
 gpool agy --bucket auto -- -p "Review PR"   # Tự bắt lỗi quota, đặt cooldown & failover xoay acc
 gpool agy-next --cooldown 5                 # Đặt cooldown acc cũ + nạp thẳng phiên agy kế tiếp

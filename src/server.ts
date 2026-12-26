@@ -11,8 +11,8 @@ import {
 } from './browser-import.ts';
 import { decryptBackupBundle, encryptBackupBundle, isEncryptedBackupBundle } from './agycrypto.ts';
 import { readAgyLease, releaseAgyLease } from './agylock.ts';
+import { useAgyAccount } from './agy-quick.ts';
 import {
-  activateAgySession,
   captureAgySession,
   exportDecryptedSessions,
   getAgySessionStatus,
@@ -969,13 +969,7 @@ export function createDaemonServer(options: CreateDaemonServerOptions): DaemonSe
           if (!account) throw new HttpError(404, `Không tìm thấy tài khoản "${aliasParam}".`);
           const body = await readJsonBody<{ force?: boolean }>(req, true);
           try {
-            const result = activateAgySession(options.paths, account, { force: Boolean(body.force) });
-            options.db.addEvent(
-              account.id,
-              account.alias,
-              'agy_session_activated',
-              `Đã nạp phiên agy của ${account.alias} vào Keychain`,
-            );
+            const result = await useAgyAccount(options.db, options.paths, account, { force: Boolean(body.force) });
             broadcast('state_changed', buildSnapshot());
             sendJson(res, 200, result);
             return;

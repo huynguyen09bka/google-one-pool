@@ -213,7 +213,7 @@ export class PoolSwitcher {
         const actRes = activateAgySession(
           this.paths,
           next,
-          { force: Boolean(options.forceAgy) },
+          { force: Boolean(options.forceAgy), knownAccounts: this.db.listAccounts() },
           options.agyDeps,
         );
         agyActivated = true;

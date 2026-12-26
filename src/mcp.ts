@@ -333,7 +333,12 @@ export function createMcpHandler(options: McpHandlerOptions) {
         });
 
         try {
-          const actRes = activateAgySession(paths, target, { force }, agyDeps);
+          const actRes = activateAgySession(
+            paths,
+            target,
+            { force, knownAccounts: db.listAccounts() },
+            agyDeps,
+          );
           db.setActiveAccount(target.alias);
           db.addEvent(
             target.id,

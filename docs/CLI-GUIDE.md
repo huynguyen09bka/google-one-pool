@@ -147,24 +147,23 @@ gpool list
 ### Bước 3 — Lưu phiên `agy` lần đầu cho từng tài khoản
 
 ```bash
-# 1) Đảm bảo agy đã đăng nhập tài khoản pro1 (nếu chưa, đăng nhập OAuth bình thường)
-gpool agy-capture pro1
+# 1) Lưu acc agy đang đăng nhập (tự nhận email, tự thêm vào pool nếu chưa có)
+gpool agy-capture
 
-# 2) Chuyển sang tài khoản pro2 để đăng nhập OAuth lần đầu rồi lưu tiếp:
-gpool switch pro2
-# ... hoàn tất /login trong agy (có thể dùng "gpool auth pro2" để mở link OAuth từ clipboard vào đúng profile) ...
-gpool agy-capture pro2
+# 2) Đăng nhập các acc còn lại: gpool tự mở đúng Chrome profile, chỉ cần bấm Allow
+gpool agy-onboard                            # mọi acc trong pool chưa lưu phiên
+gpool agy-onboard a@gmail.com b@gmail.com    # hoặc chỉ định email (acc mới tự thêm vào pool)
 ```
 
 ### Bước 4 — Đổi tài khoản hằng ngày (tức thì, không cần OAuth lại)
 
 ```bash
-# Cách 1: Chạy thẳng agy với tài khoản mong muốn (tự nạp phiên Keychain)
-gpool run pro2 -- agy
+# Cách 1: gõ vài chữ của alias/email (hoặc số #); bỏ trống để chọn từ danh sách
+gpool u pro2
+gpool u -                    # quay lại acc trước đó
 
-# Cách 2: Hoặc đổi phiên Keychain trước rồi tự gõ "agy"
-gpool agy-activate pro2
-agy
+# Cách 2: đổi rồi mở agy luôn (thêm --close nếu agy còn đang chạy)
+gpool u pro2 --close --run
 
 # Cách 3: Dùng TUI — gõ "gpool", chọn acc rồi bấm [g] để vào thẳng agy!
 ```
@@ -281,7 +280,7 @@ gpool launchagent status
 ### Quy trình F — Auto-Onboard 1/N, Mã hóa AES-256-GCM, Thống kê & Backup mã hóa
 
 ```bash
-# 1. Nạp nhanh nhiều acc mới vào agy (tự bắt link OAuth mở đúng Chrome + tự capture khi login xong)
+# 1. Đăng nhập nhanh nhiều acc mới vào agy (tự mở đúng Chrome, bấm Allow là lưu)
 gpool agy-onboard
 
 # 2. Mã hóa toàn bộ kho agy-sessions trên đĩa bằng AES-256-GCM (master key lưu trong macOS Keychain)
@@ -341,12 +340,13 @@ gpool list --status ready --json | jq -r '.accounts[].alias'
 | :--- | :--- | :--- |
 | `agy` | `gpool agy [--alias <a>] [--tag <t>] [--bucket all\|pro\|claude\|flash\|auto] [--policy lru\|round-robin\|tier-first] [--cooldown <h>] [--max-retries <N>] [--wait <s>] [--timeout <s>] [--auto-rotate] [--force] [--json] [-- <args...>]` | Smart wrapper chạy `agy` có khóa `agy.lock`, tự nạp Keychain và tự failover xoay acc khi hết quota |
 | `agy-next` | `gpool agy-next [--cooldown <h>] [--bucket <bkt>] [--tag <t>] [--policy <p>] [--wait <s>] [--force] [--open] [--json]` | Đặt cooldown acc hiện tại, xoay sang acc đã lưu `agy` kế tiếp và nạp thẳng vào Keychain |
-| `agy-capture` | `gpool agy-capture <alias> [--json]` | Lưu phiên `agy` hiện tại trong Keychain vào snapshot của `<alias>` |
+| `u` (`agy-use`) | `gpool u [tên] [--close] [--run \| -- <args...>] [--force] [--json]` | Đổi acc `agy` ngay bằng vài chữ, số `#`, `-` (acc trước) hoặc chọn từ danh sách |
+| `agy-capture` | `gpool agy-capture [alias] [--json]` | Lưu acc `agy` đang đăng nhập; bỏ trống alias thì tự nhận email và tự thêm vào pool |
 | `agy-activate` | `gpool agy-activate <alias> [--force] [--json]` | Nạp snapshot phiên `agy` của `<alias>` vào Keychain (tự re-capture acc cũ trước) |
 | `agy-status` | `gpool agy-status [--json]` | Xem phiên đang nạp trong Keychain, tiến trình `agy` đang chạy và danh sách snapshot |
 | `agy-health` | `gpool agy-health [--json]` | Kiểm tra sức khỏe toàn bộ snapshot `agy` (`refresh_token`, hạn token, mã hóa AES-256) + cảnh báo gia hạn |
 | `agy-encrypt` | `gpool agy-encrypt [--json]` | Tạo master key trong macOS Keychain & mã hóa toàn bộ snapshot `agy` trên đĩa bằng AES-256-GCM |
-| `agy-onboard` | `gpool agy-onboard [alias] [--all] [--timeout 180] [--login-cmd "..."]` | Wizard 1/N tự bắt link OAuth mở đúng Chrome & tự động capture (mã hóa) khi Keychain đăng nhập xong |
+| `agy-onboard` | `gpool agy-onboard [alias\|email ...] [--all] [--timeout 180] [--manual] [--login-cmd "..."]` | Đăng nhập lần lượt nhiều acc bằng `agy login` trong đúng Chrome profile rồi tự lưu phiên; `--manual` = copy link từ `/login` như cũ |
 | `agy-lock` | `gpool agy-lock <status\|unlock> [--json]` | Xem tiến trình đang giữ khóa `agy.lock` hoặc mở khóa khẩn cấp |
 | `stats` (`analytics`) | `gpool stats [--days 7] [--json]` | Biểu đồ hiệu suất pool, lượt switch/nạp `agy`, số lần đụng quota và độ phủ mã hóa |
 | `run` | `gpool run <alias> [--force] -- <lệnh...>` | Chạy lệnh với ngữ cảnh tài khoản (`agy`: tự nạp Keychain/ADC; `gemini`: `GEMINI_CLI_HOME`) |

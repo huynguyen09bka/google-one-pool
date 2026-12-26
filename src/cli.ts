@@ -10,9 +10,15 @@ import {
 } from './agycrypto.ts';
 import { readAgyLease, releaseAgyLease } from './agylock.ts';
 import { runAgyOnboardWizard } from './agy-onboard.ts';
+import {
+  captureLiveAccount,
+  closeAgyClients,
+  listSwitchableAccounts,
+  resolveAccountQuery,
+  useAgyAccount,
+} from './agy-quick.ts';
 import { runAgyWithFailover } from './agy-runner.ts';
 import {
-  activateAgySession,
   captureAgySession,
   exportDecryptedSessions,
   getAgySessionStatus,
@@ -20,6 +26,8 @@ import {
   hasSessionSnapshot,
   importSessionsFromBackup,
   inspectAgyHealth,
+  listCapturedAliases,
+  listRunningAgyClients,
   migrateSessionsToEncrypted,
   sessionInfoForAlias,
   type AgyActivateResult,
@@ -211,6 +219,10 @@ export async function runCli(argv: string[]): Promise<number> {
 
       case 'agy-next':
         return await handleAgyNext(parsed.flags, paths, port, asJson);
+
+      case 'u':
+      case 'agy-use':
+        return await handleAgyUse(rest, parsed.passthrough, parsed.flags, paths, port, locale, asJson);
 
       case 'agy-capture':
         return await handleAgyCapture(rest, paths, port, asJson);
@@ -916,13 +928,7 @@ async function handleAgyWrapper(
     db.close();
   }
 
-  // Best-effort sync running daemon so Web Dashboard updates live
-  if (await isDaemonAlive(port)) {
-    await fetch(`http://${DEFAULT_HOST}:${port}/api/sync`, {
-      method: 'POST',
-      headers: daemonAuthHeaders(paths),
-    }).catch(() => {});
-  }
+  await syncDaemon(paths, port);
 
   if (asJson) {
     console.log(JSON.stringify(result, null, 2));
@@ -1059,12 +1065,13 @@ async function handleAgyOnboard(
   paths: PoolPaths,
   port: number,
 ): Promise<number> {
-  const alias = args[0] ?? getStrFlag(flags, 'alias');
+  const flagAlias = getStrFlag(flags, 'alias');
+  const targets = [...args.flatMap((a) => a.split(',')).filter(Boolean), ...(flagAlias ? [flagAlias] : [])];
   const includeAll = Boolean(flags.get('all'));
   const timeoutRaw = getStrFlag(flags, 'timeout');
   const loginCmdRaw = getStrFlag(flags, 'login-cmd');
 
-  let loginCommand: { bin: string; args: string[] } | null = null;
+  let loginCommand: { bin: string; args: string[] } | null | undefined = flags.get('manual') ? null : undefined;
   if (loginCmdRaw && loginCmdRaw.trim()) {
     const parts = loginCmdRaw.trim().split(/\s+/);
     loginCommand = { bin: parts[0], args: parts.slice(1) };
@@ -1075,18 +1082,11 @@ async function handleAgyOnboard(
     await runAgyOnboardWizard({
       db,
       paths,
-      alias,
+      targets,
       includeAll,
       loginCommand,
       timeoutSeconds: timeoutRaw ? Number(timeoutRaw) : 180,
-      onAccountCaptured: async () => {
-        if (await isDaemonAlive(port)) {
-          await fetch(`http://${DEFAULT_HOST}:${port}/api/sync`, {
-            method: 'POST',
-            headers: daemonAuthHeaders(paths),
-          }).catch(() => {});
-        }
-      },
+      onAccountCaptured: () => syncDaemon(paths, port),
     });
   } finally {
     db.close();
@@ -1201,10 +1201,21 @@ async function handleAuth(
 
 async function handleAgyCapture(args: string[], paths: PoolPaths, port: number, asJson: boolean): Promise<number> {
   const [alias] = args;
-  if (!alias) throw new Error('Cú pháp: gpool agy-capture <alias>');
-
   let res: AgyCaptureResult;
-  if (await isDaemonAlive(port)) {
+  if (!alias) {
+    const db = new PoolDB(paths);
+    try {
+      const live = captureLiveAccount(db, paths);
+      if (!live) {
+        throw new Error('agy chưa đăng nhập (hoặc phiên không có email). Chạy "gpool agy-onboard <email>" để đăng nhập.');
+      }
+      if (live.created && !asJson) console.log(`Đã thêm tài khoản mới "${live.account.alias}" (${live.account.email}) vào pool.`);
+      res = live.capture;
+    } finally {
+      db.close();
+    }
+    await syncDaemon(paths, port);
+  } else if (await isDaemonAlive(port)) {
     res = await callDaemon<AgyCaptureResult>(port, `/api/accounts/${encodeURIComponent(alias)}/agy-capture`, {
       method: 'POST',
       body: JSON.stringify({}),
@@ -1229,7 +1240,7 @@ async function handleAgyCapture(args: string[], paths: PoolPaths, port: number, 
   if (asJson) console.log(JSON.stringify(res, null, 2));
   else {
     console.log(`Đã lưu phiên agy hiện tại vào "${res.alias}"${res.detected_email ? ` (${res.detected_email})` : ''}.`);
-    console.log('Từ giờ có thể đổi tức thì bằng "gpool agy-activate" hoặc "gpool run <alias> -- agy".');
+    console.log(`Đổi sang acc này bất cứ lúc nào: gpool u ${res.alias}`);
     if (res.warning) console.error(`Cảnh báo: ${res.warning}`);
   }
   return 0;
@@ -1257,9 +1268,7 @@ async function handleAgyActivate(
     try {
       const account = db.getAccount(alias);
       if (!account) throw new Error(`Không tìm thấy tài khoản "${alias}".`);
-      res = activateAgySession(paths, account, { force });
-      const extra = res.recaptured_alias ? ` (đã cập nhật lại snapshot của "${res.recaptured_alias}")` : '';
-      db.addEvent(account.id, account.alias, 'agy_session_activated', `Đã nạp phiên agy của ${account.alias} vào Keychain${extra}`);
+      res = await useAgyAccount(db, paths, account, { force });
     } finally {
       db.close();
     }
@@ -1271,6 +1280,156 @@ async function handleAgyActivate(
     if (res.recaptured_alias) console.log(`Đã đồng thời cập nhật snapshot mới cho "${res.recaptured_alias}" (token vừa được refresh).`);
     if (res.orphan_saved) console.log('Phiên keychain vừa bị ghi đè không khớp acc nào trong pool — đã lưu dự phòng vào agy-sessions/_orphan.json.');
   }
+  return 0;
+}
+
+async function askLine(question: string): Promise<string> {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return (await rl.question(question)).trim();
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * `gpool u [query]`: the short way to switch agy accounts. No query shows a picker.
+ */
+async function handleAgyUse(
+  args: string[],
+  passthrough: string[],
+  flags: Map<string, string | boolean>,
+  paths: PoolPaths,
+  port: number,
+  locale: Locale,
+  asJson: boolean,
+): Promise<number> {
+  const t = (vi: string, en: string) => pick(locale, vi, en);
+  const canAsk = !asJson && Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  const force = Boolean(flags.get('force'));
+  const runAfter = Boolean(flags.get('run')) || passthrough.length > 0;
+  let alias = '';
+
+  const db = new PoolDB(paths);
+  try {
+    db.expireElapsedCooldowns();
+    let query = args[0] ?? '';
+
+    if (!query) {
+      const rows = listSwitchableAccounts(db, paths);
+      const liveAlias = getLiveKeychainContext(paths).live_owner_alias;
+      if (asJson) {
+        const accounts = rows.map(({ account: a, captured }) => ({
+          id: a.id,
+          alias: a.alias,
+          email: a.email,
+          captured,
+          live: a.alias === liveAlias,
+        }));
+        console.log(JSON.stringify({ ok: true, live_alias: liveAlias, accounts }, null, 2));
+        return 0;
+      }
+      if (rows.length === 0) {
+        console.log(
+          t(
+            'Pool chưa có tài khoản nào. Lưu acc agy đang dùng: gpool agy-capture  |  Thêm acc: gpool agy-onboard a@gmail.com',
+            'The pool is empty. Save the current agy account: gpool agy-capture  |  Add one: gpool agy-onboard a@gmail.com',
+          ),
+        );
+        return 0;
+      }
+      for (const { account: a, captured } of rows) {
+        const view = db.computeAccountView(a);
+        const state = !captured
+          ? t('chưa đăng nhập agy', 'not signed in to agy')
+          : view.cooldown_remaining_ms > 0
+            ? `cooldown ${formatShortMs(view.cooldown_remaining_ms)}`
+            : t('sẵn sàng', 'ready');
+        console.log(`${a.alias === liveAlias ? '★' : ' '} ${pad(`#${a.id}`, 5)}${pad(a.alias, 20)}${pad(a.email, 32)}${state}`);
+      }
+      if (!canAsk) return 0;
+      query = await askLine(t('Chọn (số # hoặc vài chữ, Enter để thoát): ', 'Pick (# or a few letters, Enter to quit): '));
+      if (!query) return 0;
+    }
+
+    const account = resolveAccountQuery(db.listAccounts(), query.replace(/^#/, ''), listCapturedAliases(paths));
+    alias = account.alias;
+    const isLive = getLiveKeychainContext(paths).live_email === account.email.toLowerCase();
+
+    if (!isLive && !hasSessionSnapshot(paths, alias)) {
+      const hint = `gpool agy-onboard ${alias}`;
+      if (!canAsk) {
+        throw new Error(t(`"${alias}" chưa đăng nhập agy lần nào. Chạy: ${hint}`, `"${alias}" has never signed in to agy. Run: ${hint}`));
+      }
+      const answer = await askLine(
+        t(`"${alias}" chưa đăng nhập agy lần nào. Đăng nhập luôn? [Y/n] `, `"${alias}" has never signed in to agy. Sign in now? [Y/n] `),
+      );
+      if (/^n/i.test(answer)) return 1;
+      const res = await runAgyOnboardWizard({ db, paths, targets: [alias], restoreOriginal: false });
+      if (res.captured.length === 0) return 1;
+    }
+
+    const running = isLive || force ? [] : listRunningAgyClients();
+    if (running.length > 0) {
+      let close = Boolean(flags.get('close'));
+      if (!close && canAsk) {
+        const answer = await askLine(
+          t(`Đang chạy: ${running.join('; ')}. Đóng agy rồi chuyển? [y/N] `, `Running: ${running.join('; ')}. Close agy and switch? [y/N] `),
+        );
+        if (!/^(y|c)/i.test(answer)) return 1;
+        close = true;
+      }
+      if (!close) {
+        throw new Error(
+          t(
+            `Đang có tiến trình agy chạy (${running.join('; ')}). Đóng agy trước, hoặc thêm --close để gpool tự đóng.`,
+            `agy is running (${running.join('; ')}). Quit it first, or pass --close to let gpool close it.`,
+          ),
+        );
+      }
+      await closeAgyClients();
+    }
+
+    if (!runAfter) {
+      // agy vừa đóng có thể còn được "gpool agy" giữ khóa thêm một nhịp để lưu token.
+      const res = await useAgyAccount(db, paths, account, { force, waitLockMs: 3_000 });
+      if (asJson) {
+        console.log(JSON.stringify({ ...res, email: account.email }, null, 2));
+      } else {
+        console.log(
+          res.already_live
+            ? t(`✓ agy đang dùng sẵn "${alias}" (${account.email}).`, `✓ agy is already on "${alias}" (${account.email}).`)
+            : t(`✓ agy đã chuyển sang "${alias}" (${account.email}).`, `✓ agy switched to "${alias}" (${account.email}).`),
+        );
+        if (res.orphan_saved) {
+          console.log(
+            t(
+              'Phiên trước đó không thuộc acc nào trong pool — đã lưu dự phòng vào agy-sessions/_orphan.json.',
+              'The previous session belongs to no pool account — backed up to agy-sessions/_orphan.json.',
+            ),
+          );
+        }
+        const cooldownMs = db.computeAccountView(account).cooldown_remaining_ms;
+        if (cooldownMs > 0) {
+          console.log(
+            t(`Lưu ý: acc này còn cooldown ${formatShortMs(cooldownMs)}.`, `Note: this account is on cooldown for ${formatShortMs(cooldownMs)}.`),
+          );
+        }
+      }
+    }
+  } finally {
+    db.close();
+  }
+
+  if (runAfter) {
+    const runFlags = new Map(flags);
+    runFlags.set('alias', alias);
+    if (!runFlags.has('wait')) runFlags.set('wait', '3');
+    const isPrintMode = passthrough.some((a) => /^(-p|--print|--prompt)(=|$)/.test(a));
+    if (canAsk && !isPrintMode) runFlags.set('interactive', true);
+    return await handleAgyWrapper([], passthrough, runFlags, paths, port, asJson);
+  }
+  await syncDaemon(paths, port);
   return 0;
 }
 
@@ -1287,7 +1446,7 @@ async function handleAgyStatus(paths: PoolPaths, port: number, asJson: boolean):
     return 0;
   }
 
-  console.log(`Keychain agy ("gemini"/"antigravity"): ${res.keychain_present ? 'có phiên' : 'trống'}`);
+  console.log(`Keychain agy: ${res.keychain_present ? 'có phiên' : 'trống'}`);
   if (res.keychain_present) {
     console.log(`Chủ phiên hiện tại: ${res.live_owner_alias ?? (res.live_unknown ? 'không rõ (chưa capture)' : 'không rõ')}`);
   }
@@ -1856,14 +2015,13 @@ async function handleRun(
     if (!account) throw new Error(`Không tìm thấy tài khoản "${alias}".`);
 
     if (path.basename(cmdParts[0]).toLowerCase() === 'agy' && hasSessionSnapshot(paths, account.alias)) {
-      const res = activateAgySession(paths, account, { force: Boolean(flags.get('force')) });
+      const res = await useAgyAccount(db, paths, account, { force: Boolean(flags.get('force')) });
       agyActivated = true;
       console.error(
         `Đã nạp phiên agy của "${account.alias}" vào Keychain` +
           (res.recaptured_alias ? ` (đã cập nhật lại snapshot của "${res.recaptured_alias}")` : '') +
           '.',
       );
-      db.addEvent(account.id, account.alias, 'agy_session_activated', `gpool run nạp phiên agy cho ${account.alias}`);
     }
 
     const switcher = new PoolSwitcher({ db, paths });
@@ -2373,6 +2531,9 @@ function isBooleanFlag(key: string): boolean {
     key === 'force' ||
     key === 'agy' ||
     key === 'auto-rotate' ||
+    key === 'manual' ||
+    key === 'close' ||
+    key === 'run' ||
     key === 'interactive' ||
     key === 'encrypted' ||
     key === 'with-sessions'
@@ -2393,6 +2554,15 @@ async function isDaemonAlive(port: number): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** Best-effort: tells a running daemon to push fresh state to the Web Dashboard / Menu Bar. */
+async function syncDaemon(paths: PoolPaths, port: number): Promise<void> {
+  if (!(await isDaemonAlive(port))) return;
+  await fetch(`http://${DEFAULT_HOST}:${port}/api/sync`, {
+    method: 'POST',
+    headers: daemonAuthHeaders(paths),
+  }).catch(() => {});
 }
 
 function daemonAuthHeaders(paths: PoolPaths = resolvePaths()): Record<string, string> {
@@ -2622,12 +2792,6 @@ Kiểm tra sức khỏe toàn bộ snapshot agy (refresh_token, hạn access_tok
   'agy-encrypt': `gpool agy-encrypt [--json]
 Tạo 1 master key AES-256 duy nhất trong macOS Keychain ("google-one-pool"/"master-key") và mã hóa toàn bộ snapshot agy v1 hiện có trên đĩa sang định dạng v2 AES-256-GCM (kèm AAD gắn với alias).`,
 
-  'agy-onboard': `gpool agy-onboard [alias] [--all] [--timeout <giây>] [--login-cmd "<lệnh>"]
-Wizard 1/N nạp nhanh nhiều tài khoản mới vào agy:
-  - Tự động theo dõi Clipboard (và stdout nếu có --login-cmd) để bắt link OAuth Google
-  - Tự mở link OAuth đó thẳng vào đúng Chrome profile của từng tài khoản (gắn sẵn login_hint/authuser)
-  - Tự theo dõi macOS Keychain và tự động capture (mã hóa AES-256-GCM) ngay khi bạn bấm Allow xong!`,
-
   stats: `gpool stats (alias: analytics) [--days 7] [--json]
 Hiển thị thống kê hiệu suất toàn pool: tỷ lệ sẵn sàng, độ phủ mã hóa AES-256-GCM, biểu đồ hoạt động N ngày gần đây (lượt switch/nạp agy vs số lần đụng quota) và bảng chi tiết từng tài khoản.`,
 
@@ -2659,14 +2823,6 @@ Ví dụ:
   gpool cooldown pro1 3 --bucket claude --reason "Hết quota Claude"
   gpool cooldown pro1 clear --bucket claude
   gpool cooldown pro1 clear`,
-
-  'agy-capture': `gpool agy-capture <alias>
-Lưu snapshot phiên đăng nhập agy hiện tại trong macOS Keychain ("gemini"/"antigravity") vào tài khoản <alias>.
-Nếu email trong Keychain không khớp tài khoản <alias>, lệnh sẽ từ chối để tránh lưu nhầm.
-
-Quy trình:
-  1) Đăng nhập agy bằng đúng tài khoản <alias>
-  2) Chạy: gpool agy-capture <alias>`,
 
   'agy-activate': `gpool agy-activate <alias> [--force]
 Nạp snapshot phiên agy đã lưu của <alias> vào macOS Keychain để đổi tài khoản tức thì KHÔNG cần OAuth lại.

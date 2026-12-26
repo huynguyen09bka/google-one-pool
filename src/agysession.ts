@@ -26,13 +26,18 @@ import type {
  *
  * agy lưu phiên đăng nhập Google trong macOS Keychain qua zalando/go-keyring
  * (shell ra /usr/bin/security): generic password service "gemini", account
- * "antigravity". Module này snapshot/restore item đó theo từng tài khoản pool,
+ * "antigravity-unified" (agy 1.6+) hoặc "antigravity" (bản cũ). Module này snapshot/restore item đó theo từng tài khoản pool,
  * kèm file "credential-user-scope" và các file secrets fallback của agy, để
  * đổi tài khoản agy mà không cần đăng nhập lại.
  */
 
 export const AGY_KEYCHAIN_SERVICE = 'gemini';
+/** Mục Keychain của các bản agy cũ. */
 export const AGY_KEYCHAIN_ACCOUNT = 'antigravity';
+/** Mục Keychain "unified sign-in" mà agy 1.6+ dùng thay cho mục cũ. */
+export const AGY_UNIFIED_KEYCHAIN_ACCOUNT = 'antigravity-unified';
+/** Thứ tự ưu tiên khi tìm phiên đang đăng nhập: mục mới trước, mục cũ sau. */
+const AGY_KEYCHAIN_ACCOUNTS: readonly string[] = [AGY_UNIFIED_KEYCHAIN_ACCOUNT, AGY_KEYCHAIN_ACCOUNT];
 export const AGY_KEYCHAIN_LABEL = 'gemini';
 const SECURITY_BIN = '/usr/bin/security';
 const PGREP_BIN = '/usr/bin/pgrep';
@@ -45,8 +50,10 @@ const AGY_SCOPE_RELATIVE = path.join(
   'credential-user-scope',
 );
 const AGY_CLI_DIR_RELATIVE = path.join('.gemini', 'antigravity-cli');
+const AGY_UNIFIED_MARKER_RELATIVE = path.join('.gemini', 'antigravity-unified-session');
 const AGY_SECRET_FILE_CANDIDATES = [
   'antigravity-oauth-token',
+  'antigravity-oauth-token-unified',
   'secrets.json',
   'auth-secrets.json',
   'private-secrets.json',
@@ -82,6 +89,8 @@ export interface AgySessionSnapshot {
   detected_email: string | null;
   captured_at: string;
   blob_sha256: string;
+  /** Mục Keychain chứa phiên này; snapshot cũ không có field này = mục "antigravity". */
+  keychain_account?: string;
   keychain_blob_b64: string;
   user_scope: string | null;
   extra_files: Record<string, string>;
@@ -90,6 +99,7 @@ export interface AgySessionSnapshot {
 interface EncryptedAgySessionFile extends EncryptedSnapshotEnvelope {
   version: 2;
   encrypted: true;
+  keychain_account?: string;
   alias: string;
   detected_email: string | null;
   captured_at: string;
@@ -111,6 +121,8 @@ export interface AgyActivateResult {
   alias: string;
   recaptured_alias: string | null;
   orphan_saved: boolean;
+  /** Keychain vốn đã là tài khoản này — chỉ cập nhật snapshot, không ghi đè phiên. */
+  already_live?: boolean;
   skipped_running_check?: boolean;
 }
 
@@ -244,20 +256,8 @@ function sha256Hex(data: Buffer | string): string {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 
-/**
- * Reads the agy credential blob from the login keychain. Returns null when the
- * item does not exist. Trailing newline emitted by `security -w` is stripped.
- */
-export function readKeychainBlob(deps?: AgySessionDeps): Buffer | null {
-  const { securityRun } = resolveDeps(deps);
-  const res = securityRun([
-    'find-generic-password',
-    '-s',
-    AGY_KEYCHAIN_SERVICE,
-    '-a',
-    AGY_KEYCHAIN_ACCOUNT,
-    '-w',
-  ]);
+function readKeychainItem(account: string, securityRun: SecurityRunner): Buffer | null {
+  const res = securityRun(['find-generic-password', '-s', AGY_KEYCHAIN_SERVICE, '-a', account, '-w']);
   if (res.status !== 0) {
     return null;
   }
@@ -268,11 +268,34 @@ export function readKeychainBlob(deps?: AgySessionDeps): Buffer | null {
   return blob;
 }
 
+function readLiveCredential(deps?: AgySessionDeps): { account: string; blob: Buffer } | null {
+  const { securityRun } = resolveDeps(deps);
+  for (const account of AGY_KEYCHAIN_ACCOUNTS) {
+    const blob = readKeychainItem(account, securityRun);
+    if (blob) return { account, blob };
+  }
+  return null;
+}
+
+/**
+ * Reads the agy credential blob from the login keychain (unified item first, then
+ * the legacy one). Returns null when neither exists. Trailing newline emitted by
+ * `security -w` is stripped.
+ */
+export function readKeychainBlob(deps?: AgySessionDeps): Buffer | null {
+  return readLiveCredential(deps)?.blob ?? null;
+}
+
 /**
  * Writes a credential blob back into the login keychain, updating the existing
- * item (-U) and keeping the same label that agy writes ("gemini").
+ * item (-U) and keeping the same label that agy writes ("gemini"). The item is read
+ * back afterwards because `security -i` can truncate long lines without failing.
  */
-export function writeKeychainBlob(blob: Buffer, deps?: AgySessionDeps): void {
+export function writeKeychainBlob(
+  blob: Buffer,
+  deps?: AgySessionDeps,
+  account: string = AGY_KEYCHAIN_ACCOUNT,
+): void {
   const { securityRun } = resolveDeps(deps);
   const text = blob.toString('utf8');
   if (!Buffer.from(text, 'utf8').equals(blob)) {
@@ -280,7 +303,7 @@ export function writeKeychainBlob(blob: Buffer, deps?: AgySessionDeps): void {
   }
   const stdinCmd = buildAddGenericPasswordStdin({
     service: AGY_KEYCHAIN_SERVICE,
-    account: AGY_KEYCHAIN_ACCOUNT,
+    account,
     label: AGY_KEYCHAIN_LABEL,
     data: blob,
   });
@@ -288,6 +311,9 @@ export function writeKeychainBlob(blob: Buffer, deps?: AgySessionDeps): void {
   if (res.status !== 0) {
     const detail = res.stderr.toString('utf8').trim();
     throw new Error(`Không ghi được phiên vào Keychain: ${detail || `mã lỗi ${res.status}`}`);
+  }
+  if (!readKeychainItem(account, securityRun)?.equals(blob)) {
+    throw new Error('Keychain không lưu đúng phiên vừa ghi — hãy thử lại, hoặc đăng nhập lại bằng "agy login".');
   }
 }
 
@@ -325,6 +351,14 @@ function writeUserScope(osHome: string, value: string | null): void {
   }
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   writeFileRestricted(file, value);
+}
+
+/** agy 1.6+ để file rỗng này cạnh mục Keychain unified; tạo lại nếu thiếu. */
+function ensureUnifiedMarker(osHome: string): void {
+  const file = path.join(osHome, AGY_UNIFIED_MARKER_RELATIVE);
+  if (fs.existsSync(file)) return;
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  writeFileRestricted(file, '');
 }
 
 function collectExtraSecretFiles(osHome: string): Record<string, string> {
@@ -465,6 +499,7 @@ function loadSnapshotWithInfo(
         detected_email: enc.detected_email ?? null,
         captured_at: enc.captured_at ?? '',
         blob_sha256: enc.blob_sha256 ?? '',
+        keychain_account: enc.keychain_account,
         keychain_blob_b64: secret.keychain_blob_b64,
         user_scope: secret.user_scope ?? null,
         extra_files: secret.extra_files ?? {},
@@ -531,6 +566,7 @@ function writeSnapshotFile(
       detected_email: snapshot.detected_email,
       captured_at: snapshot.captured_at,
       blob_sha256: snapshot.blob_sha256,
+      keychain_account: snapshot.keychain_account,
       ...enc,
     };
     writeFileRestricted(filePath, JSON.stringify(fileObj, null, 2));
@@ -600,15 +636,17 @@ function findSnapshotAliasBySha(paths: PoolPaths, sha: string): string | null {
 
 function buildSnapshotFromLive(
   alias: string,
-  blob: Buffer,
+  live: { account: string; blob: Buffer },
   osHome: string,
 ): AgySessionSnapshot {
+  const { account, blob } = live;
   return {
     version: 1,
     alias,
     detected_email: detectEmailInBlob(blob),
     captured_at: new Date().toISOString(),
     blob_sha256: sha256Hex(blob),
+    keychain_account: account,
     keychain_blob_b64: blob.toString('base64'),
     user_scope: readUserScope(osHome),
     extra_files: collectExtraSecretFiles(osHome),
@@ -626,15 +664,15 @@ export function captureAgySession(
   deps?: AgySessionDeps,
 ): AgyCaptureResult {
   const { osHome } = resolveDeps(deps);
-  const blob = readKeychainBlob(deps);
-  if (!blob) {
+  const live = readLiveCredential(deps);
+  if (!live) {
     throw new Error(
-      `Chưa thấy phiên agy trong Keychain (item "${AGY_KEYCHAIN_SERVICE}"/"${AGY_KEYCHAIN_ACCOUNT}"). ` +
+      `Chưa thấy phiên agy trong Keychain (item "${AGY_KEYCHAIN_SERVICE}"/"${AGY_UNIFIED_KEYCHAIN_ACCOUNT}"). ` +
         'Hãy đăng nhập trong agy trước rồi chạy lại lệnh này.',
     );
   }
 
-  const snapshot = buildSnapshotFromLive(account.alias, blob, osHome);
+  const snapshot = buildSnapshotFromLive(account.alias, live, osHome);
   let warning: string | undefined;
   if (snapshot.detected_email && snapshot.detected_email !== account.email.toLowerCase()) {
     throw new Error(
@@ -668,14 +706,30 @@ export function captureAgySession(
  * - Trước khi ghi đè: nếu item hiện tại thuộc acc khác đã biết (khớp sha hoặc
  *   marker), snapshot của acc đó được cập nhật lại (token refresh drift). Nếu
  *   không rõ chủ, lưu dự phòng vào _orphan.json thay vì mất phiên.
+ * - Nếu Keychain đã đúng là acc này: giữ nguyên phiên live (mới hơn snapshot).
+ * - `knownAccounts` giúp nhận ra chủ phiên theo email khi acc đó chưa từng được capture.
  */
 export function activateAgySession(
   paths: PoolPaths,
   account: AccountRecordLike,
-  options: { force?: boolean } = {},
+  options: { force?: boolean; knownAccounts?: AccountRecordLike[] } = {},
   deps?: AgySessionDeps,
 ): AgyActivateResult {
   const { osHome } = resolveDeps(deps);
+  const live = readLiveCredential(deps);
+  const liveEmail = live ? detectEmailInBlob(live.blob) : null;
+
+  if (live && liveEmail && liveEmail === account.email.toLowerCase()) {
+    ensureSessionsDir(paths);
+    writeSnapshotFile(
+      snapshotFilePath(paths, account.alias),
+      buildSnapshotFromLive(account.alias, live, osHome),
+      deps,
+    );
+    writeMarker(paths, account.alias);
+    return { ok: true, alias: account.alias, recaptured_alias: null, orphan_saved: false, already_live: true };
+  }
+
   const loaded = loadSnapshotWithInfo(paths, account.alias, deps);
   const snapshot = loaded?.snapshot ?? null;
   if (!snapshot) {
@@ -694,37 +748,53 @@ export function activateAgySession(
     );
   }
 
-  const current = readKeychainBlob(deps);
+  const targetSlot =
+    snapshot.keychain_account && AGY_KEYCHAIN_ACCOUNTS.includes(snapshot.keychain_account)
+      ? snapshot.keychain_account
+      : AGY_KEYCHAIN_ACCOUNT;
+  if (live?.account === AGY_UNIFIED_KEYCHAIN_ACCOUNT && targetSlot !== live.account) {
+    // agy mới ưu tiên mục unified nên nạp vào mục cũ sẽ không có tác dụng.
+    throw new Error(
+      `Phiên đã lưu của "${account.alias}" thuộc bản agy cũ, agy hiện tại không đọc được. ` +
+        `Đăng nhập lại 1 lần bằng "gpool agy-onboard ${account.alias}".`,
+    );
+  }
+
   let recapturedAlias: string | null = null;
   let orphanSaved = false;
 
-  if (current) {
-    const currentSha = sha256Hex(current);
+  if (live) {
     const marker = readMarker(paths);
-    let ownerAlias = findSnapshotAliasBySha(paths, currentSha) ?? marker?.alias ?? null;
+    let ownerAlias = findSnapshotAliasBySha(paths, sha256Hex(live.blob)) ?? marker?.alias ?? null;
 
     // Nếu blob hiện tại detect được email khác chủ snapshot -> chủ thực sự
     // không rõ (user có thể đã login tay acc khác): lưu orphan thay vì ghi đè
     // nhầm snapshot.
     if (ownerAlias) {
       const ownerMeta = loadSnapshotMeta(paths, ownerAlias);
-      const liveEmail = detectEmailInBlob(current);
       if (ownerMeta?.detected_email && liveEmail && ownerMeta.detected_email !== liveEmail) {
         ownerAlias = null;
       }
     }
+    if (!ownerAlias && liveEmail) {
+      ownerAlias = options.knownAccounts?.find((a) => a.email.toLowerCase() === liveEmail)?.alias ?? null;
+    }
 
     if (ownerAlias && ownerAlias !== account.alias) {
-      const refreshed = buildSnapshotFromLive(ownerAlias, current, osHome);
-      writeSnapshotFile(snapshotFilePath(paths, ownerAlias), refreshed, deps);
+      writeSnapshotFile(
+        snapshotFilePath(paths, ownerAlias),
+        buildSnapshotFromLive(ownerAlias, live, osHome),
+        deps,
+      );
       recapturedAlias = ownerAlias;
-    } else if (!ownerAlias || ownerAlias !== account.alias) {
-      writeSnapshotFile(orphanFilePath(paths), buildSnapshotFromLive('_orphan', current, osHome), deps);
+    } else if (!ownerAlias) {
+      writeSnapshotFile(orphanFilePath(paths), buildSnapshotFromLive('_orphan', live, osHome), deps);
       orphanSaved = true;
     }
   }
 
-  writeKeychainBlob(Buffer.from(snapshot.keychain_blob_b64, 'base64'), deps);
+  writeKeychainBlob(Buffer.from(snapshot.keychain_blob_b64, 'base64'), deps, targetSlot);
+  if (targetSlot === AGY_UNIFIED_KEYCHAIN_ACCOUNT) ensureUnifiedMarker(osHome);
   writeUserScope(osHome, snapshot.user_scope);
   restoreExtraSecretFiles(osHome, snapshot.extra_files);
   writeMarker(paths, account.alias);
@@ -1164,6 +1234,10 @@ export function importSessionsFromBackup(
         typeof snap.blob_sha256 === 'string' && snap.blob_sha256
           ? snap.blob_sha256
           : sha256Hex(Buffer.from(snap.keychain_blob_b64, 'base64')),
+      keychain_account:
+        typeof snap.keychain_account === 'string' && AGY_KEYCHAIN_ACCOUNTS.includes(snap.keychain_account)
+          ? snap.keychain_account
+          : undefined,
       keychain_blob_b64: snap.keychain_blob_b64,
       user_scope: typeof snap.user_scope === 'string' ? snap.user_scope : null,
       extra_files: safeExtraFiles,

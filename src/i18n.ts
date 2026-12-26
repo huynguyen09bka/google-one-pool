@@ -52,14 +52,15 @@ Chrome Control, Rotation & Keep-Alive:
   gpool check [alias]                   Probe & refresh session cookies (one account or full pool)
 
 agy CLI Automation (Auto-Failover, Keychain, Encryption & MCP):
+  gpool u [name]                        Switch agy account now: a few letters, #id, "-" = previous, empty = pick
   gpool agy [flags] -- <args...>        Smart wrapper: agy.lock lease + Keychain activation + quota auto-failover
   gpool agy-next [--cooldown <h>] [--bucket <bkt>]  Rotate to next captured agy account & activate Keychain
-  gpool agy-capture <alias>             Capture current agy Keychain session (AES-256-GCM encrypted)
+  gpool agy-capture [alias]             Save the account agy is signed in with (auto-adds new accounts)
   gpool agy-activate <alias> [--force]  Restore saved agy session into Keychain (no re-login required)
   gpool agy-status                      Inspect live Keychain owner and saved snapshots
   gpool agy-health [--json]             Audit snapshot health, AES-256 encryption coverage & renewal alerts
   gpool agy-encrypt [--json]            Encrypt all plaintext v1 snapshots with AES-256-GCM (Keychain master key)
-  gpool agy-onboard [--alias <a>|--all] 1/N wizard: intercept OAuth URLs, open right Chrome & auto-capture
+  gpool agy-onboard [email|alias ...]   Sign in many accounts: opens the right Chrome, you click Allow, it saves
   gpool agy-lock <status|unlock>        Inspect or force-release the agy.lock concurrency lease
   gpool stats [--days 7] [--json]       7-day usage & quota analytics chart (alias: analytics)
   gpool run <alias> -- agy              Activate saved agy session (or GEMINI_CLI_HOME / ADC) and run command
@@ -107,14 +108,15 @@ Quản lý & nhập tài khoản:
   gpool check [alias]                   Kiểm tra & làm mới cookie (1 acc hoặc toàn bộ pool)
 
 Phiên agy CLI (Auto-Failover, Keychain, Mã hóa & MCP):
+  gpool u [tên]                         Đổi acc agy ngay: gõ vài chữ, số #, "-" = acc trước, bỏ trống = chọn
   gpool agy [flags] -- <args...>        Chạy agy có tự phát hiện hết quota + tự xoay acc + khóa agy.lock
   gpool agy-next [--cooldown <h>] [--bucket <bkt>]  Xoay sang acc agy kế tiếp & tự nạp Keychain (1 lệnh)
-  gpool agy-capture <alias>             Lưu phiên agy hiện tại trong Keychain (tự mã hóa AES-256-GCM)
+  gpool agy-capture [alias]             Lưu acc agy đang đăng nhập (acc mới tự thêm vào pool)
   gpool agy-activate <alias> [--force]  Nạp phiên đã lưu vào Keychain — đổi acc agy không cần login lại
   gpool agy-status                      Xem phiên keychain hiện tại thuộc acc nào + các snapshot đã lưu
   gpool agy-health [--json]             Kiểm tra sức khỏe toàn bộ snapshot agy + mã hóa AES-256 + cảnh báo gia hạn
   gpool agy-encrypt [--json]            Mã hóa toàn bộ snapshot agy trên đĩa bằng AES-256-GCM (Keychain master key)
-  gpool agy-onboard [--alias <a>|--all] Wizard 1/N tự bắt link OAuth mở đúng Chrome & tự động capture phiên agy
+  gpool agy-onboard [email|alias ...]   Đăng nhập nhiều acc: tự mở đúng Chrome, bấm Allow là lưu
   gpool agy-lock <status|unlock>        Xem hoặc mở khóa agy.lock (chống xung đột Keychain giữa nhiều agent)
   gpool stats [--days 7] [--json]       Xem biểu đồ hiệu suất pool, lượt xoay vòng & tỷ lệ đụng quota
   gpool run <alias> -- agy              Tự nạp phiên đã lưu rồi chạy agy (với CLI khác: ADC / GEMINI_CLI_HOME)
@@ -183,8 +185,25 @@ Audit all agy session snapshots (refresh_token presence, access token expiry, em
   'agy-encrypt': `gpool agy-encrypt [--json]
 Creates a 256-bit AES master key in macOS Keychain ("google-one-pool"/"master-key") and encrypts all plaintext v1 agy snapshots on disk to v2 AES-256-GCM.`,
 
-  'agy-onboard': `gpool agy-onboard [alias] [--all] [--timeout <sec>] [--login-cmd "<cmd>"]
-1/N Auto-Onboard wizard for new accounts: watches clipboard/stdout for Google OAuth URLs, opens them in the matching Chrome profile, and auto-captures encrypted snapshots once Keychain updates.`,
+  'agy-use': `gpool u [query] [--close] [--run | -- <agy-args...>] [--force] [--json]   (alias of: gpool agy-use)
+Switch agy to another account without signing in again.
+  gpool u              Show all accounts and pick one
+  gpool u pro2         Alias, #id, email, or just the first few letters
+  gpool u -            Back to the previously used account
+  gpool u pro2 --run   Switch, then start agy
+  gpool u pro2 -- -c   Switch, then run agy with these arguments
+
+If agy is still running, gpool asks before closing it (--close skips the question). Never use /logout to switch: it revokes the saved session.`,
+
+  'agy-capture': `gpool agy-capture [alias] [--json]
+Save the account agy is signed in with right now. Without an alias, gpool reads the email itself and adds the account to the pool if it is new.`,
+
+  'agy-onboard': `gpool agy-onboard [alias|email ...] [--all] [--timeout <sec>] [--manual] [--login-cmd "<cmd>"]
+Sign several accounts in to agy, one after another. gpool runs "agy login", opens the page in the matching Chrome profile, and saves the session as soon as you click Allow.
+  gpool agy-onboard                          Every pool account without a saved session
+  gpool agy-onboard a@gmail.com b@gmail.com  Add these to the pool and sign them in
+The account agy was using is saved first and restored at the end.
+--manual keeps the old flow (type /login in agy and copy the link).`,
 
   'agy-lock': `gpool agy-lock <status|unlock> [--json]
 Inspect the current agy.lock holder or force-unlock a stuck lease.`,
@@ -260,8 +279,26 @@ Kiểm tra sức khỏe toàn bộ snapshot agy (refresh_token, hạn access_tok
   'agy-encrypt': `gpool agy-encrypt [--json]
 Tạo 1 master key AES-256 duy nhất trong macOS Keychain ("google-one-pool"/"master-key") và mã hóa toàn bộ snapshot agy v1 hiện có trên đĩa sang định dạng v2 AES-256-GCM.`,
 
-  'agy-onboard': `gpool agy-onboard [alias] [--all] [--timeout <giây>] [--login-cmd "<lệnh>"]
-Wizard 1/N nạp nhanh nhiều tài khoản mới vào agy: tự bắt link OAuth mở đúng Chrome profile và tự động capture (mã hóa AES-256-GCM) khi Keychain cập nhật.`,
+  'agy-use': `gpool u [tên] [--close] [--run | -- <tham số agy...>] [--force] [--json]   (tên đầy đủ: gpool agy-use)
+Đổi tài khoản agy ngay, không cần đăng nhập lại.
+  gpool u              Hiện danh sách để chọn
+  gpool u pro2         Alias, số #, email, hoặc chỉ vài chữ đầu
+  gpool u -            Quay lại tài khoản vừa dùng trước đó
+  gpool u pro2 --run   Đổi xong mở agy luôn
+  gpool u pro2 -- -c   Đổi xong chạy agy với các tham số này
+
+Nếu agy còn đang chạy, gpool sẽ hỏi trước khi đóng (--close để khỏi hỏi). Đừng dùng /logout để đổi acc: lệnh đó thu hồi phiên đã lưu.`,
+
+  'agy-capture': `gpool agy-capture [alias] [--json]
+Lưu tài khoản agy đang đăng nhập. Không cần gõ alias: gpool tự đọc email và tự thêm vào pool nếu là acc mới.
+Nếu có alias mà email trong Keychain không khớp, lệnh sẽ từ chối để tránh lưu nhầm.`,
+
+  'agy-onboard': `gpool agy-onboard [alias|email ...] [--all] [--timeout <giây>] [--manual] [--login-cmd "<lệnh>"]
+Đăng nhập agy lần lượt cho nhiều tài khoản. gpool tự chạy "agy login", mở trang đăng nhập trong đúng Chrome profile, và lưu phiên ngay khi bạn bấm Allow.
+  gpool agy-onboard                          Mọi acc trong pool chưa lưu phiên
+  gpool agy-onboard a@gmail.com b@gmail.com  Thêm các acc này vào pool rồi đăng nhập
+Acc agy đang dùng được lưu lại trước và trả về như cũ khi xong.
+--manual dùng cách cũ (gõ /login trong agy rồi copy link).`,
 
   'agy-lock': `gpool agy-lock <status|unlock> [--json]
 Xem tiến trình/agent nào đang giữ khóa agy.lock hoặc ép mở khóa (unlock) nếu cần.`,
@@ -294,6 +331,7 @@ export function getCommandHelpText(locale: Locale, rawCmd: string): string | nul
     info: 'show',
     delete: 'rm',
     use: 'switch',
+    u: 'agy-use',
     rotate: 'next',
     analytics: 'stats',
     language: 'lang',

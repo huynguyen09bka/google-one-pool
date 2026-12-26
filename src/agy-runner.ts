@@ -423,7 +423,7 @@ export async function runAgyWithFailover(options: RunAgyFailoverOptions): Promis
         const actRes = activateAgySession(
           paths,
           current,
-          { force: Boolean(options.forceAgy) },
+          { force: Boolean(options.forceAgy), knownAccounts: db.listAccounts() },
           options.agyDeps,
         );
         db.addEvent(

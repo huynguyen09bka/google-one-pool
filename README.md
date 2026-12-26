@@ -22,7 +22,8 @@ Includes instant **macOS Keychain session switching** (no re-OAuth or `/logout`)
 - **AES-256-GCM Session Security**:
   - Encrypts stored `agy` session snapshots on disk using a single 256-bit master key in macOS Keychain (`google-one-pool`/`master-key`) with alias-bound AAD (`gpool agy-encrypt`).
   - Passphrase-encrypted portable backups (`scrypt` + `AES-256-GCM`) let you migrate metadata + `agy` sessions safely between Macs.
-- **1/N Auto-Onboard (`gpool agy-onboard`)**: Watches Clipboard/stdout for Google OAuth URLs, opens them in the exact matching Chrome profile (`login_hint` / `authuser`), and auto-captures encrypted snapshots the instant Keychain updates.
+- **Fast Import (`gpool agy-onboard a@gmail.com b@gmail.com`)**: Runs `agy login` for each account, opens the page in the matching Chrome profile, and saves the encrypted session as soon as you click Allow.
+- **Fast Switch (`gpool u pro2`)**: Change the `agy` account with a few letters, `#id`, or `-` for the previous one.
 - **Fast Browser Import**: Auto-scan Chrome/Brave metadata (`Local State` / `Preferences`) or paste `accounts.google.com/SignOutOptions` (`⌘A` `⌘C`) to bulk-import multi-login accounts (`/u/0`, `/u/1`...) in 5 seconds.
 - **Local Web Dashboard & Native macOS Menu Bar**: Real-time SSE updates on `http://127.0.0.1:47891` (Dark & Light themes, mobile responsive, Health & Analytics modals) plus a lightweight Swift Menu Bar app.
 
@@ -30,7 +31,7 @@ Includes instant **macOS Keychain session switching** (no re-OAuth or `/logout`)
 
 ## Security & Safety Principles
 
-- **Official Flows Only**: Never decrypts Chrome `Cookies`/`Login Data` (`os_crypt`) and never bypasses CAPTCHA/2FA. For `agy` CLI, `gpool` intentionally snapshots/restores the single official macOS Keychain item (`gemini`/`antigravity`) via `/usr/bin/security` only on explicit commands.
+- **Official Flows Only**: Never decrypts Chrome `Cookies`/`Login Data` (`os_crypt`) and never bypasses CAPTCHA/2FA. For `agy` CLI, `gpool` intentionally snapshots/restores the single official macOS Keychain item (`gemini`/`antigravity-unified`, or `antigravity` on older `agy`) via `/usr/bin/security` only on explicit commands.
 - **Never Touches Your System Chrome Profile**: Deleting a `linked` account only removes its pool entry and never modifies your original Chrome profile directory.
 - **Strict Local Isolation**: HTTP daemon binds strictly to `127.0.0.1:47891` with `Host` & `Origin` CSRF validation. Data lives under `~/.google-one-pool` (`0700`), SQLite DB (`0600`), and snapshots (`0600`, AES-256-GCM encrypted).
 
@@ -72,17 +73,19 @@ gpool add pro1 acc1@example.com --tags pro,primary --renewal 2026-12-31
 
 ### 2. Capture & Rotate `agy` CLI Sessions (Zero Re-Login)
 
-First time per account (or automate N accounts with `gpool agy-onboard`):
+First time per account:
 
 ```bash
-gpool agy-onboard             # 1/N auto-OAuth + auto-capture wizard
-# Or manually per account after signing into agy:
-gpool agy-capture pro1
+gpool agy-capture                            # Save the account agy is using now (auto-adds it to the pool)
+gpool agy-onboard a@gmail.com b@gmail.com    # Add more accounts: just click Allow in Chrome
+gpool agy-onboard                            # Or sign in every pool account that has no session yet
 ```
 
 Daily usage (**never use `/logout`** to switch saved accounts — it revokes the refresh token; just close `agy` and rotate):
 
 ```bash
+gpool u                                     # Pick an account (or: gpool u pro2, gpool u -)
+gpool u pro2 --run                          # Switch, then start agy
 gpool agy                                   # Interactive agy with agy.lock + auto-selected ready account
 gpool agy --bucket auto -- -p "Review PR"   # Batch/agent mode with automatic quota failover
 gpool agy-next --cooldown 5                 # Put current acc on cooldown & activate next agy Keychain session

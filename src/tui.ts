@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { readAgyLease, releaseAgyLease } from './agylock.ts';
+import { useAgyAccount } from './agy-quick.ts';
 import {
-  activateAgySession,
   captureAgySession,
   getAgySessionStatus,
   getLiveKeychainContext,
@@ -831,7 +831,7 @@ function renderModal(state: TuiState, width: number, maxBodyRows: number): strin
     out.push(boxTop('Trạng thái phiên agy CLI (macOS Keychain)', width, ANSI.cyan));
     out.push(
       boxLine(
-        `Keychain ("gemini"/"antigravity"): ${st.keychain_present ? paint(ANSI.brightGreen, 'Có phiên') : paint(ANSI.gray, 'Trống')}`,
+        `Keychain agy: ${st.keychain_present ? paint(ANSI.brightGreen, 'Có phiên') : paint(ANSI.gray, 'Trống')}`,
         innerW,
         ANSI.cyan,
       ),
@@ -1545,8 +1545,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
           try {
             const acc = db.getAccount(alias);
             if (!acc) throw new Error(`Không tìm thấy "${alias}".`);
-            res = activateAgySession(paths, acc, { force });
-            db.addEvent(acc.id, acc.alias, 'agy_session_activated', `Đã nạp phiên agy của ${acc.alias} vào Keychain`);
+            res = await useAgyAccount(db, paths, acc, { force });
           } finally {
             db.close();
           }
@@ -1580,13 +1579,12 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
           return;
         }
         if (hasSessionSnapshot(paths, acc.alias)) {
-          const res = activateAgySession(paths, acc, { force: false });
+          const res = await useAgyAccount(db, paths, acc);
           console.log(
             `✓ Đã nạp phiên agy của "${acc.alias}" vào Keychain` +
               (res.recaptured_alias ? ` (đã cập nhật snapshot "${res.recaptured_alias}")` : '') +
               '.',
           );
-          db.addEvent(acc.id, acc.alias, 'agy_session_activated', `gpool tui nạp phiên agy cho ${acc.alias}`);
         } else {
           console.log(
             `! "${acc.alias}" chưa lưu phiên agy — mở agy với phiên Keychain hiện tại. Sau khi login, nhấn [c] trong TUI để lưu.`,
@@ -2594,7 +2592,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
           { id: 'clipboard', label: '3. Nhập từ Clipboard (tự lọc mọi Gmail)', hint: '(import-clipboard)' },
           { id: 'manual-emails', label: '4. Nhập danh sách nhiều email thủ công', hint: '(import-emails)' },
           { id: 'login-wizard', label: '5. Chạy Wizard đăng nhập Profile riêng (1/N)', hint: '(login-wizard)' },
-          { id: 'agy-onboard', label: '6. Auto-Onboard phiên agy 1/N (tự bắt OAuth)', hint: '(agy-onboard)' },
+          { id: 'agy-onboard', label: '6. Đăng nhập agy cho mọi acc chưa lưu (chỉ cần bấm Allow)', hint: '(agy-onboard)' },
         ],
       };
       draw();

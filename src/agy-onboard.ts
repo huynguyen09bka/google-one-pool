@@ -1,7 +1,11 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import readline from 'node:readline';
 import { acquireAgyLease, DEFAULT_LEASE_TTL_MS } from './agylock.ts';
+import { captureLiveAccount, ensureAccountForEmail, resolveAccountQuery, useAgyAccount } from './agy-quick.ts';
 import {
   captureAgySession,
   detectEmailInBlob,
@@ -13,7 +17,7 @@ import {
 import type { PoolPaths } from './config.ts';
 import type { PoolDB } from './db.ts';
 import { PoolSwitcher } from './switcher.ts';
-import type { AccountRecord } from './types.ts';
+import type { AccountRecord, DiscoveredBrowserAccount } from './types.ts';
 
 const OAUTH_URL_REGEX = /https:\/\/accounts\.google\.com\/o\/oauth2\/[^\s"'<>)\]]+/gi;
 
@@ -27,6 +31,29 @@ export function extractGoogleOAuthUrl(text: string): string | null {
   const match = OAUTH_URL_REGEX.exec(cleaned);
   if (!match) return null;
   return match[0].replace(/[.,;:!?]+$/, '');
+}
+
+/**
+ * True when the installed agy has the `agy login` subcommand (older builds only sign in
+ * from inside the interactive UI).
+ */
+export function supportsAgyLogin(bin = 'agy'): boolean {
+  const res = spawnSync(bin, ['login', '--help'], { encoding: 'utf8', timeout: 10_000 });
+  return `${res.stdout ?? ''}${res.stderr ?? ''}`.includes('Usage: agy login');
+}
+
+/**
+ * agy opens its sign-in page with the first `open` on PATH, i.e. in the default browser
+ * and whatever profile is in front. A no-op `open` placed first lets gpool open the link
+ * in the right Chrome profile instead.
+ */
+function createOpenShim(): { env: NodeJS.ProcessEnv; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpool-open-'));
+  fs.writeFileSync(path.join(dir, 'open'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  return {
+    env: { ...process.env, BROWSER: 'true', PATH: `${dir}${path.delimiter}${process.env.PATH ?? ''}` },
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
 }
 
 export interface WaitKeychainOptions {
@@ -83,6 +110,8 @@ export interface OnboardSingleOptions {
   account: AccountRecord;
   switcher?: PoolSwitcher;
   loginCommand?: { bin: string; args: string[] } | null;
+  /** The login command exits once sign-in is finished (true for `agy login`), so wait for it instead of polling. */
+  loginExitsWhenDone?: boolean;
   watchClipboard?: boolean;
   readClipboardFn?: () => Promise<string>;
   timeoutMs?: number;
@@ -117,8 +146,6 @@ export async function onboardSingleAccount(options: OnboardSingleOptions): Promi
   const oauthUrlsOpened: string[] = [];
   const seenUrls = new Set<string>();
 
-  await switcher.switchTo(account.alias, { openChrome: false });
-
   const initialBlob = readKeychainBlob(options.agyDeps);
   const initialEmail = initialBlob ? detectEmailInBlob(initialBlob) : null;
   const initialSha = initialBlob ? crypto.createHash('sha256').update(initialBlob).digest('hex') : null;
@@ -148,20 +175,32 @@ export async function onboardSingleAccount(options: OnboardSingleOptions): Promi
   };
 
   let loginChild: ReturnType<typeof spawn> | null = null;
+  let loginExit: Promise<void> | null = null;
+  let loginOutput = '';
+  let openShim: ReturnType<typeof createOpenShim> | null = null;
   if (options.loginCommand) {
     try {
+      openShim = createOpenShim();
       loginChild = spawn(options.loginCommand.bin, options.loginCommand.args, {
-        env: { ...process.env, BROWSER: 'echo' },
+        env: openShim.env,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       const onData = (chunk: Buffer) => {
-        const url = extractGoogleOAuthUrl(chunk.toString('utf8'));
+        loginOutput += chunk.toString('utf8');
+        // Chỉ đọc các dòng đã trọn vẹn: link OAuth dài có thể đến thành nhiều chunk.
+        const url = extractGoogleOAuthUrl(loginOutput.slice(0, loginOutput.lastIndexOf('\n') + 1));
         if (url) void openDetectedOAuth(url, options.loginCommand!.bin);
       };
       loginChild.stdout?.on('data', onData);
       loginChild.stderr?.on('data', onData);
-      loginChild.once('error', (err) => {
-        log(`! Không khởi chạy được "${options.loginCommand!.bin}": ${err.message}`);
+      const child = loginChild;
+      loginExit = new Promise((resolve) => {
+        child.once('close', () => resolve());
+        child.once('error', (err) => {
+          loginOutput += err.message;
+          log(`! Không khởi chạy được "${options.loginCommand!.bin}": ${err.message}`);
+          resolve();
+        });
       });
     } catch (err) {
       log(`! Lỗi khởi chạy login command: ${err instanceof Error ? err.message : String(err)}`);
@@ -187,11 +226,16 @@ export async function onboardSingleAccount(options: OnboardSingleOptions): Promi
     clipTimer.unref();
   }
 
+  const timeoutMs = options.timeoutMs ?? 180_000;
   try {
+    if (loginExit && options.loginExitsWhenDone) {
+      await Promise.race([loginExit, sleepAbortable(timeoutMs, abortCtrl.signal)]);
+    }
     const waitRes = await waitForKeychainAccount({
       targetEmail: account.email,
       previousSha: initialSha,
-      timeoutMs: options.timeoutMs ?? 180_000,
+      // Lệnh login đã kết thúc thì Keychain đã có kết quả cuối cùng, chỉ cần đọc lại.
+      timeoutMs: options.loginExitsWhenDone ? 500 : timeoutMs,
       pollMs: options.pollMs ?? 1_200,
       signal: abortCtrl.signal,
       agyDeps: options.agyDeps,
@@ -203,11 +247,14 @@ export async function onboardSingleAccount(options: OnboardSingleOptions): Promi
         alias: account.alias,
         email: account.email,
         oauthUrlsOpened,
-        reason: abortCtrl.signal.aborted ? 'Đã hủy/bỏ qua' : 'Hết thời gian chờ đăng nhập OAuth vào Keychain',
+        reason: abortCtrl.signal.aborted
+          ? 'Đã hủy/bỏ qua'
+          : describeLoginFailure(account, initialSha, loginOutput, options.agyDeps),
       };
     }
 
     const cap = captureAgySession(paths, account, { ...options.agyDeps, encrypt: options.encrypt ?? true });
+    db.setActiveAccount(account.alias);
     db.addEvent(
       account.id,
       account.alias,
@@ -225,18 +272,48 @@ export async function onboardSingleAccount(options: OnboardSingleOptions): Promi
       } catch {
         // Ignore.
       }
+      await Promise.race([loginExit, sleepAbortable(2_000)]);
     }
+    openShim?.cleanup();
     options.signal?.removeEventListener('abort', forwardAbort);
   }
+}
+
+/** Explains a sign-in that ended without the expected account, never echoing OAuth links. */
+function describeLoginFailure(
+  account: AccountRecord,
+  initialSha: string | null,
+  loginOutput: string,
+  agyDeps?: AgySessionDeps,
+): string {
+  const blob = readKeychainBlob(agyDeps);
+  const email = blob ? detectEmailInBlob(blob) : null;
+  if (blob && email && crypto.createHash('sha256').update(blob).digest('hex') !== initialSha) {
+    return `Trên Chrome đã chọn "${email}" thay vì "${account.email}". Chạy lại và chọn đúng tài khoản.`;
+  }
+  const lastLine = loginOutput
+    .replace(/https?:\/\/\S+/g, '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => /error|lỗi|fail|ENOENT/i.test(l))
+    .pop();
+  return lastLine ?? 'Hết thời gian chờ đăng nhập OAuth vào Keychain';
 }
 
 export interface RunOnboardWizardOptions {
   db: PoolDB;
   paths: PoolPaths;
-  alias?: string;
+  /** Aliases, ids or emails to sign in; an email not in the pool yet is added first. */
+  targets?: string[];
   includeAll?: boolean;
+  /** Defaults to `agy login` when the installed agy has it; null = only watch the clipboard. */
   loginCommand?: { bin: string; args: string[] } | null;
   timeoutSeconds?: number;
+  /** Put agy back on the account it was using before the wizard (default true). */
+  restoreOriginal?: boolean;
+  switcher?: PoolSwitcher;
+  agyDeps?: AgySessionDeps;
+  discover?: () => DiscoveredBrowserAccount[];
   onAccountCaptured?: (alias: string) => Promise<void> | void;
 }
 
@@ -248,21 +325,43 @@ export async function runAgyOnboardWizard(options: RunOnboardWizardOptions): Pro
   skipped: string[];
   failed: Array<{ alias: string; reason: string }>;
 }> {
-  const { db, paths } = options;
+  const { db, paths, agyDeps, discover } = options;
+
+  // agy login ghi đè phiên trong Keychain, nên luôn lưu phiên đang dùng trước.
+  const live = captureLiveAccount(db, paths, { agyDeps, discover });
+  if (live) {
+    console.log(
+      `✓ Đã lưu phiên agy đang dùng: ${live.account.alias} (${live.account.email})${live.created ? ' — vừa thêm vào pool' : ''}.`,
+    );
+  }
+
+  const all = db.listAccounts();
   let targets: AccountRecord[];
-  if (options.alias) {
-    const found = db.getAccount(options.alias);
-    if (!found) throw new Error(`Không tìm thấy tài khoản "${options.alias}".`);
-    targets = [found];
+  if (options.targets && options.targets.length > 0) {
+    targets = options.targets.map((t) =>
+      t.includes('@') ? ensureAccountForEmail(db, t, discover).account : resolveAccountQuery(all, t),
+    );
   } else {
-    const all = db.listAccounts();
     targets = options.includeAll ? all : all.filter((acc) => !hasSessionSnapshot(paths, acc.alias));
   }
 
   if (targets.length === 0) {
-    console.log('Tất cả tài khoản trong pool đều đã có phiên agy được lưu! (Dùng --all để onboard lại.)');
+    console.log(
+      all.length === 0
+        ? 'Pool chưa có tài khoản nào.'
+        : `Cả ${all.length} tài khoản trong pool đều đã lưu phiên agy (dùng --all để đăng nhập lại).`,
+    );
+    console.log('Thêm tài khoản: gpool agy-onboard a@gmail.com b@gmail.com   (hoặc: gpool import-chrome)');
     return { captured: [], skipped: [], failed: [] };
   }
+
+  const loginCommand =
+    options.loginCommand === undefined
+      ? supportsAgyLogin()
+        ? { bin: 'agy', args: ['login'] }
+        : null
+      : options.loginCommand;
+  const autoLogin = options.loginCommand === undefined && loginCommand !== null;
 
   const lease = await acquireAgyLease(paths, {
     alias: targets[0].alias,
@@ -273,22 +372,23 @@ export async function runAgyOnboardWizard(options: RunOnboardWizardOptions): Pro
   const captured: string[] = [];
   const skipped: string[] = [];
   const failed: Array<{ alias: string; reason: string }> = [];
-  const switcher = new PoolSwitcher({ db, paths });
+  const switcher = options.switcher ?? new PoolSwitcher({ db, paths });
 
   console.log(`\n=== Auto-Onboard phiên agy (${targets.length} tài khoản) ===`);
-  console.log('Cơ chế tự động:');
-  console.log('  • Copy link OAuth từ agy (/login) → gpool tự mở thẳng vào đúng Chrome profile của từng acc.');
-  console.log('  • Ngay khi bạn bấm "Allow" xong trên Chrome → gpool tự phát hiện Keychain và lưu snapshot mã hóa!\n');
+  console.log(
+    autoLogin
+      ? 'gpool tự mở trang đăng nhập trong đúng Chrome profile — chỉ cần bấm "Allow" / "Cho phép".'
+      : 'Mở agy, gõ /login rồi copy link OAuth — gpool sẽ tự mở trong đúng Chrome profile và lưu phiên.',
+  );
+  console.log('Phím nhanh: [s]+Enter bỏ qua | [o]+Enter mở Chrome | [q]+Enter dừng');
 
   try {
     for (let i = 0; i < targets.length; i += 1) {
       const acc = targets[i];
       console.log(`\n[${i + 1}/${targets.length}] Tài khoản: ${acc.alias} (${acc.email}) [${acc.profile_mode}]`);
-      console.log('  → Mở Chrome profile sẵn & chờ đăng nhập agy (tự động bắt link OAuth từ Clipboard/stdout)...');
-      console.log('  → Phím nhanh trên Terminal: [s]+Enter bỏ qua | [o]+Enter mở Chrome | [q]+Enter dừng Wizard');
 
       const abortCtrl = new AbortController();
-      let userAction: 'none' | 'skip' | 'quit' = 'none';
+      let userAction = 'none' as 'none' | 'skip' | 'quit';
 
       const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
       const onLine = (line: string) => {
@@ -313,8 +413,10 @@ export async function runAgyOnboardWizard(options: RunOnboardWizardOptions): Pro
           paths,
           account: acc,
           switcher,
-          loginCommand: options.loginCommand ?? null,
-          watchClipboard: true,
+          loginCommand,
+          loginExitsWhenDone: autoLogin,
+          watchClipboard: !autoLogin,
+          agyDeps,
           timeoutMs: (options.timeoutSeconds ?? 180) * 1000,
           encrypt: true,
           onLog: (m) => console.log(`  ${m}`),
@@ -341,6 +443,12 @@ export async function runAgyOnboardWizard(options: RunOnboardWizardOptions): Pro
     }
   } finally {
     lease.release();
+  }
+
+  if (live && options.restoreOriginal !== false) {
+    // force: agy đang mở (nếu có) chính là đang dùng tài khoản này.
+    const res = await useAgyAccount(db, paths, live.account, { force: true, agyDeps });
+    if (!res.already_live) console.log(`\nagy vẫn dùng "${live.account.alias}" như trước. Đổi acc: gpool u <tên>`);
   }
 
   console.log(

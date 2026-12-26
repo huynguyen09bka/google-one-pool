@@ -64,11 +64,16 @@ gpool import-chrome --tags pro
 gpool import-clipboard --profile "Default" --tags pro
 ```
 
-### Workflow B — 1/N Auto-Onboard for `agy` Sessions
+### Workflow B — Import & Switch `agy` Accounts
 ```bash
-# Intercepts OAuth URLs (Clipboard/stdout), opens the matching Chrome profile,
-# and auto-captures encrypted AES-256-GCM snapshots once Keychain updates:
-gpool agy-onboard
+gpool agy-capture                            # Save the account agy is using now
+gpool agy-onboard a@gmail.com b@gmail.com    # Add more: runs `agy login`, you click Allow
+gpool agy-onboard                            # Every pool account without a session
+
+gpool u                                      # Pick an account
+gpool u pro2                                 # Alias, #id, email or first letters
+gpool u -                                    # Previous account
+gpool u pro2 --close --run                   # Close running agy, switch, start agy again
 ```
 
 ### Workflow C — Automated Rotation & Quota Failover (`gpool agy`)
