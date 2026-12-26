@@ -15,6 +15,7 @@ Tài liệu này hướng dẫn chi tiết cách cài đặt, sử dụng **giao
 5. [Tra cứu chi tiết toàn bộ lệnh CLI](#5-tra-cứu-chi-tiết-toàn-bộ-lệnh-cli)
 6. [Biến môi trường & cấu trúc thư mục dữ liệu](#6-biến-môi-trường--cấu-trúc-thư-mục-dữ-liệu)
 7. [Xử lý lỗi thường gặp (Troubleshooting)](#7-xử-lý-lỗi-thường-gặp-troubleshooting)
+8. [Quản lý tài khoản Codex CLI](#8-quản-lý-tài-khoản-codex-cli)
 
 ---
 
@@ -221,7 +222,7 @@ gpool agy-lock unlock
 }
 ```
 
-8 tools được cung cấp qua MCP:
+11 tools được cung cấp qua MCP (3 tool `codex_*` xem mục 8):
 - `pool_status`: tổng quan pool, acc active, chủ Keychain `agy`, trạng thái khóa `agy.lock`, mốc hết cooldown gần nhất.
 - `agy_health`: kiểm tra sức khỏe toàn bộ snapshot (`refresh_token`, hạn `access_token`, khớp email, mã hóa AES-256) và cảnh báo gia hạn.
 - `agy_acquire`: chọn acc tốt nhất (lọc theo `tag`, `bucket`, `policy`), giữ khóa `agy.lock`, nạp Keychain.
@@ -350,7 +351,7 @@ gpool list --status ready --json | jq -r '.accounts[].alias'
 | `agy-lock` | `gpool agy-lock <status\|unlock> [--json]` | Xem tiến trình đang giữ khóa `agy.lock` hoặc mở khóa khẩn cấp |
 | `stats` (`analytics`) | `gpool stats [--days 7] [--json]` | Biểu đồ hiệu suất pool, lượt switch/nạp `agy`, số lần đụng quota và độ phủ mã hóa |
 | `run` | `gpool run <alias> [--force] -- <lệnh...>` | Chạy lệnh với ngữ cảnh tài khoản (`agy`: tự nạp Keychain/ADC; `gemini`: `GEMINI_CLI_HOME`) |
-| `mcp` | `gpool mcp` | Chạy MCP Server qua `stdio` (JSON-RPC 2.0, 8 tools gồm `pool_analytics`) cho AI Agents |
+| `mcp` | `gpool mcp` | Chạy MCP Server qua `stdio` (JSON-RPC 2.0, 11 tools) cho AI Agents |
 
 ### Dịch vụ nền, Dashboard, macOS & Sao lưu
 | Lệnh | Cú pháp & Flags | Mô tả |
@@ -412,3 +413,35 @@ gpool list --status ready --json | jq -r '.accounts[].alias'
 
 5. **Web Dashboard hoặc TUI chưa thấy cập nhật sau khi đổi phiên hoặc nâng cấp mã nguồn**
    - Khởi động lại daemon nền: `gpool daemon stop && gpool daemon start`.
+
+---
+
+## 8. Quản lý tài khoản Codex CLI
+
+Pool Codex tách riêng với pool Google: mỗi mục là một đăng nhập **ChatGPT** của `codex`.
+
+```bash
+gpool codex capture                 # Lưu acc codex đang đăng nhập (chạy 1 lần)
+gpool codex login work              # Đăng nhập thêm acc, acc đang dùng giữ nguyên
+gpool codex                         # Quota 5h / tuần đã dùng của từng acc (alias: gpool cx)
+gpool codex use work                # Đổi acc cho lệnh "codex" thường ("-" = acc trước)
+gpool codex next                    # Đổi sang acc còn nhiều quota nhất
+gpool codex run -- exec "review PR" # Hết quota thì tự xoay acc và chạy lại từ đầu
+gpool codex run --alias work        # Mở codex bằng acc "work" mà không đổi acc mặc định
+```
+
+Trong TUI nhấn `C`; Web Dashboard và Menu Bar có khu vực Codex riêng. MCP có `codex_status`, `codex_switch`, `codex_run`.
+
+**Cách hoạt động**
+
+- Mỗi acc có một `CODEX_HOME` riêng tại `~/.google-one-pool/codex-homes/<alias>/`. `config.toml`, session, skills, memories là symlink về `~/.codex`, nên `codex resume` thấy lịch sử của mọi acc.
+- `use` chép `auth.json` của acc đích vào `~/.codex`. Trước đó token mới nhất của acc cũ được ghi ngược về thư mục của nó. Acc đang đăng nhập mà chưa lưu sẽ được tự lưu.
+- Quota đọc qua `codex app-server` (cùng nguồn với `/status`).
+
+**Lưu ý**
+
+- Đừng dùng `codex logout` để đổi acc: lệnh đó thu hồi token đã lưu. Nếu lỡ, chạy `gpool codex login <alias>`.
+- Sau `use`, mở lại các phiên `codex` và extension IDE đang chạy để nhận acc mới.
+- Tránh `use` đúng acc đang chạy dở bằng `codex run` ở terminal khác.
+- `auth.json` trong pool **không được mã hóa** (quyền `0600`, giống Codex gốc) và **không nằm trong `gpool export`**.
+- Chỉ hỗ trợ đăng nhập ChatGPT (không quản lý API key) và yêu cầu Codex lưu credential dạng file (mặc định).

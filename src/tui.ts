@@ -23,6 +23,13 @@ import {
 } from './browser-import.ts';
 import { isAccountChromeRunning } from './chrome.ts';
 import {
+  CodexPool,
+  formatCodexState,
+  formatCodexUsage,
+  type CodexOverview,
+  type CodexState,
+} from './codex-pool.ts';
+import {
   DEFAULT_HOST,
   VALID_PLAN_TIERS,
   readDaemonToken,
@@ -124,6 +131,7 @@ export type TuiModal =
   | { type: 'agy-status'; status: AgyStatusResult }
   | { type: 'agy-health'; report: AgyHealthReport }
   | { type: 'analytics'; report: PoolAnalyticsReport }
+  | { type: 'codex'; overview: CodexOverview; cursor: number; confirmDelete: string | null }
   | { type: 'help'; scroll: number };
 
 const USE_COLOR = !process.env.NO_COLOR;
@@ -677,6 +685,7 @@ function renderNoticeAndFooter(state: TuiState, width: number, inModal: boolean)
         k('o', 'Chrome'),
         k('x', 'CD'),
         k('p', 'Check'),
+        k('C', 'Codex'),
       ].join(' ')
     : [
         k('↑↓/jk', tr('Chọn', 'Nav')),
@@ -690,6 +699,7 @@ function renderNoticeAndFooter(state: TuiState, width: number, inModal: boolean)
         k('p', 'Check'),
         k('H', tr('Sức khỏe', 'Health')),
         k('U', tr('Thống kê', 'Stats')),
+        k('C', 'Codex'),
       ].join(' ');
   const row2 = compact
     ? [
@@ -991,6 +1001,75 @@ function renderModal(state: TuiState, width: number, maxBodyRows: number): strin
     return out;
   }
 
+  if (modal.type === 'codex') {
+    const lang: Locale = state.locale ?? state.snapshot?.settings?.language ?? 'vi';
+    const tr = (vi: string, en: string) => pick(lang, vi, en);
+    const { accounts, live } = modal.overview;
+    const colors: Record<CodexState, string> = {
+      active: ANSI.brightGreen,
+      ready: ANSI.green,
+      exhausted: ANSI.red,
+      cooldown: ANSI.yellow,
+      needs_login: ANSI.red,
+    };
+    const emailW = width >= 100 ? 28 : 0;
+    const cell = (text: string, w: number) => padRightWidth(truncateWidth(text, w - 1), w);
+
+    out.push(boxTop(tr('Codex CLI — tài khoản & quota đã dùng', 'Codex CLI — accounts & quota used'), width, ANSI.cyan));
+    if (accounts.length === 0) {
+      out.push(
+        boxLine(
+          tr('Chưa có tài khoản. Nhấn [c] để lưu acc codex đang đăng nhập.', 'No accounts yet. Press [c] to save the current codex login.'),
+          innerW,
+          ANSI.cyan,
+        ),
+      );
+    }
+    const visible = Math.max(3, maxBodyRows - 7);
+    const start = Math.max(0, Math.min(modal.cursor - visible + 1, accounts.length - visible));
+    for (let i = start; i < Math.min(accounts.length, start + visible); i += 1) {
+      const a = accounts[i];
+      const active = i === modal.cursor;
+      const row =
+        (active ? paint(ANSI.cyan + ANSI.bold, '▸') : ' ') +
+        (a.is_live ? paint(ANSI.brightGreen, '★ ') : '  ') +
+        cell(String(a.number), 3) +
+        cell(active ? paint(ANSI.bold, a.alias) : a.alias, 16) +
+        (emailW ? cell(a.email, emailW) : '') +
+        cell(formatCodexUsage(a.usage, lang), 22) +
+        paint(colors[a.state], formatCodexState(a, lang));
+      out.push(boxLine(row, innerW, ANSI.cyan));
+    }
+    out.push(boxSep(width, ANSI.cyan));
+    if (live.status === 'unmanaged') {
+      out.push(
+        boxLine(
+          paint(ANSI.yellow, `${tr('Đang đăng nhập nhưng chưa lưu', 'Signed in but not saved')}: ${live.email} — [c]`),
+          innerW,
+          ANSI.cyan,
+        ),
+      );
+    }
+    out.push(
+      boxLine(
+        modal.confirmDelete
+          ? paint(ANSI.red, tr(`Nhấn [d] lần nữa để xóa "${modal.confirmDelete}" khỏi pool.`, `Press [d] again to remove "${modal.confirmDelete}".`))
+          : paint(ANSI.gray, tr('[Enter] Đổi acc  [n] Acc nhiều quota nhất  [g] Chạy codex  [c] Lưu acc đang login', '[Enter] Switch  [n] Most quota  [g] Run codex  [c] Save current login')),
+        innerW,
+        ANSI.cyan,
+      ),
+    );
+    out.push(
+      boxLine(
+        paint(ANSI.gray, tr('[r] Đọc lại quota  [x] Gỡ cooldown  [d] Xóa  [Esc] Đóng  •  Thêm acc: gpool codex login <alias>', '[r] Reload quota  [x] Clear cooldown  [d] Remove  [Esc] Close  •  Add: gpool codex login <alias>')),
+        innerW,
+        ANSI.cyan,
+      ),
+    );
+    out.push(boxBottom(width, ANSI.cyan));
+    return out;
+  }
+
   // Help modal
   const helpEntries: Array<[string, string, string]> = [
     ['↑/↓ hoặc j/k', 'Di chuyển chọn tài khoản (1-9 nhảy nhanh)', 'gpool list'],
@@ -999,6 +1078,7 @@ function renderModal(state: TuiState, width: number, maxBodyRows: number): strin
     ['g', 'Nạp phiên agy & chạy trực tiếp lệnh agy CLI', 'gpool run <alias> -- agy'],
     ['a', 'Nạp phiên agy đã lưu vào macOS Keychain', 'gpool agy-activate <alias>'],
     ['c', 'Lưu phiên agy đang đăng nhập vào tài khoản', 'gpool agy-capture <alias>'],
+    ['C', 'Pool Codex CLI: quota, đổi acc, chạy codex', 'gpool codex'],
     ['A / H / U', 'Trạng thái agy / Sức khỏe + Mã hóa AES-256 / Thống kê 7 ngày', 'gpool agy-status / agy-health / stats'],
     ['n / N', 'Xoay acc (+Chrome) / Xoay nhanh agy kế tiếp & nạp Keychain', 'gpool next / agy-next'],
     ['o / l', 'Mở Chrome Profile / Mở trang đăng nhập điền sẵn email', 'gpool open / login <alias>'],
@@ -2172,6 +2252,109 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     }
   };
 
+  // ── Codex pool (always local; the daemon is only told to re-broadcast) ──
+
+  const withCodex = async <T>(fn: (pool: CodexPool) => T | Promise<T>): Promise<T> => {
+    const db = new PoolDB(paths);
+    const pool = new CodexPool({ db, paths });
+    try {
+      return await fn(pool);
+    } finally {
+      pool.close();
+      db.close();
+      if (await isDaemonAlive(port)) await callDaemon(port, '/api/sync', { method: 'POST' }, paths).catch(() => {});
+    }
+  };
+
+  const codexAction = (label: string, fn: (pool: CodexPool) => Promise<string | null>) => {
+    const cursor = state.modal?.type === 'codex' ? state.modal.cursor : 0;
+    void runAction(label, async () => {
+      await withCodex(async (pool) => {
+        const message = await fn(pool);
+        const overview = pool.overview();
+        state.modal = {
+          type: 'codex',
+          overview,
+          cursor: Math.max(0, Math.min(cursor, overview.accounts.length - 1)),
+          confirmDelete: null,
+        };
+        if (message) setNotice(message, 'success');
+      });
+    });
+  };
+
+  const openCodex = (maxAgeMs: number) => {
+    const lang: Locale = state.locale ?? state.snapshot?.settings?.language ?? 'vi';
+    codexAction(pick(lang, 'Đang đọc quota Codex...', 'Reading Codex quota...'), async (pool) => {
+      const { errors } = await pool.refresh({ maxAgeMs });
+      if (errors.length > 0) setNotice(errors.map((e) => `${e.alias}: ${e.error}`).join(' • '), 'warn');
+      return null;
+    });
+  };
+
+  const handleCodexKey = (m: Extract<TuiModal, { type: 'codex' }>, str: string, key: readline.Key) => {
+    const lang: Locale = state.locale ?? state.snapshot?.settings?.language ?? 'vi';
+    const tr = (vi: string, en: string) => pick(lang, vi, en);
+    const { accounts } = m.overview;
+    const sel = accounts[m.cursor];
+    const switched = (alias: string, running: number) =>
+      tr(`Codex đang dùng "${alias}".`, `Codex now uses "${alias}".`) +
+      (running > 0 ? tr(' Mở lại các phiên codex đang chạy.', ' Restart running codex sessions.') : '');
+
+    if (str !== 'd') m.confirmDelete = null;
+
+    if (str === 'q') {
+      state.modal = null;
+      draw();
+    } else if ((key.name === 'up' || str === 'k') && sel) {
+      m.cursor = (m.cursor - 1 + accounts.length) % accounts.length;
+      draw();
+    } else if ((key.name === 'down' || str === 'j') && sel) {
+      m.cursor = (m.cursor + 1) % accounts.length;
+      draw();
+    } else if (str === 'r') {
+      openCodex(0);
+    } else if (str === 'c') {
+      codexAction(tr('Đang lưu đăng nhập Codex...', 'Saving Codex login...'), async (pool) => {
+        const { account } = pool.capture();
+        await pool.refresh({ aliases: [account.alias] });
+        return tr(`Đã lưu "${account.alias}".`, `Saved "${account.alias}".`);
+      });
+    } else if (str === 'n') {
+      codexAction(tr('Đang chọn acc còn nhiều quota...', 'Picking the account with most quota...'), async (pool) => {
+        const res = await pool.next();
+        return switched(res.account.alias, res.runningPids.length);
+      });
+    } else if ((key.name === 'return' || str === 's') && sel) {
+      codexAction(tr(`Đang đổi sang "${sel.alias}"...`, `Switching to "${sel.alias}"...`), async (pool) => {
+        const res = pool.use(sel.alias);
+        return switched(res.account.alias, res.runningPids.length);
+      });
+    } else if (str === 'g' && sel) {
+      void suspendAndRun(async () => {
+        // Leave every keystroke to codex.
+        process.stdin.pause();
+        await options.runCliSubcommand(['codex', 'run', '--alias', sel.alias]);
+        await waitEnterOnCookedStdin();
+      }).then(() => openCodex(60_000));
+    } else if (str === 'x' && sel) {
+      codexAction(tr('Đang gỡ cooldown...', 'Clearing cooldown...'), async (pool) => {
+        pool.clearCooldown(sel.alias);
+        return tr(`Đã gỡ cooldown "${sel.alias}".`, `Cleared cooldown for "${sel.alias}".`);
+      });
+    } else if (str === 'd' && sel) {
+      if (m.confirmDelete !== sel.alias) {
+        m.confirmDelete = sel.alias;
+        draw();
+        return;
+      }
+      codexAction(tr(`Đang xóa "${sel.alias}"...`, `Removing "${sel.alias}"...`), async (pool) => {
+        pool.remove(sel.alias);
+        return tr(`Đã xóa "${sel.alias}" khỏi pool.`, `Removed "${sel.alias}" from the pool.`);
+      });
+    }
+  };
+
   // ── Keypress Handler ─────────────────────────────────────
 
   const onKeypress = (str: string, key: readline.Key) => {
@@ -2189,6 +2372,11 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
       if (key.name === 'escape') {
         state.modal = null;
         draw();
+        return;
+      }
+
+      if (m.type === 'codex') {
+        handleCodexKey(m, str, key);
         return;
       }
 
@@ -2491,6 +2679,11 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     if (str === 'v') {
       state.modal = { type: 'events', scroll: 0 };
       draw();
+      return;
+    }
+
+    if (str === 'C') {
+      openCodex(60_000);
       return;
     }
 

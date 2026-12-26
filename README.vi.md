@@ -16,10 +16,11 @@ Công cụ quản lý pool nhiều tài khoản **Google AI Pro / Ultra** (3–1
 - **Tự động xoay vòng & Auto-Failover `agy` (`gpool agy`)**:
   - Khóa nguyên tử `agy.lock` chống xung đột Keychain giữa nhiều terminal/agent.
   - Tự phát hiện lỗi hết quota (`429`, `RESOURCE_EXHAUSTED`, `"resets in 3h 30m"`), tự parse thời gian reset & model bucket (`pro`, `claude`, `opus`, `sonnet`, `flash`), đặt cooldown, nạp acc kế tiếp và tự chạy lại.
-- **Tích hợp sẵn MCP Server (`gpool mcp`)**: Giao tiếp `stdio` JSON-RPC 2.0 với 8 tools (`pool_status`, `agy_health`, `agy_acquire`, `agy_release`, `agy_report_quota`, `agy_clear_cooldown`, `agy_run`, `pool_analytics`) để Devin, Claude Code, Codex, Cursor tự thuê & xoay tài khoản.
+- **Tích hợp sẵn MCP Server (`gpool mcp`)**: Giao tiếp `stdio` JSON-RPC 2.0 với 11 tools (`pool_status`, `agy_health`, `agy_acquire`, `agy_release`, `agy_report_quota`, `agy_clear_cooldown`, `agy_run`, `pool_analytics`, `codex_status`, `codex_switch`, `codex_run`) để Devin, Claude Code, Codex, Cursor tự thuê & xoay tài khoản.
 - **Bảo mật AES-256-GCM**:
   - Mã hóa kho phiên `agy-sessions` trên đĩa bằng 1 master key 256-bit lưu trong macOS Keychain (`gpool agy-encrypt`), gắn AAD theo alias chống tráo file.
   - Backup mã hóa di động (`scrypt` + `AES-256-GCM`) giúp chuyển cả metadata + toàn bộ phiên `agy` sang máy Mac khác an toàn.
+- **Quản lý cả Codex CLI (`gpool codex`)**: Xem quota 5h / tuần của từng acc ChatGPT, đổi acc, tự xoay khi hết quota. Xem [hướng dẫn](./docs/CLI-GUIDE.md#8-quản-lý-tài-khoản-codex-cli).
 - **Nhập nhanh (`gpool agy-onboard a@gmail.com b@gmail.com`)**: Tự chạy `agy login` cho từng acc, mở đúng Chrome profile, bấm Allow là lưu phiên (mã hóa).
 - **Chuyển nhanh (`gpool u pro2`)**: Đổi acc `agy` bằng vài chữ, số `#`, hoặc `-` để quay lại acc trước.
 - **Thống kê hiệu suất 7 ngày (`gpool stats`)**: Biểu đồ lượt switch, nạp `agy`, đụng quota và độ phủ mã hóa trên CLI, TUI, Web Dashboard và MCP.

@@ -36,6 +36,7 @@ import {
   type AgyStatusResult,
 } from './agysession.ts';
 import { computePoolAnalytics } from './analytics.ts';
+import { runCodexCli } from './codex-cli.ts';
 import {
   discoverBrowserProfiles,
   extractEmailsFromText,
@@ -244,6 +245,18 @@ export async function runCli(argv: string[]): Promise<number> {
 
       case 'agy-onboard':
         return await handleAgyOnboard(rest, parsed.flags, paths, port);
+
+      case 'codex':
+      case 'cx':
+        return await runCodexCli({
+          args: rest,
+          passthrough: parsed.passthrough,
+          flags: parsed.flags,
+          paths,
+          locale,
+          asJson,
+          notify: () => syncDaemon(paths, port),
+        });
 
       case 'stats':
       case 'analytics':
@@ -2536,7 +2549,9 @@ function isBooleanFlag(key: string): boolean {
     key === 'run' ||
     key === 'interactive' ||
     key === 'encrypted' ||
-    key === 'with-sessions'
+    key === 'with-sessions' ||
+    key === 'cached' ||
+    key === 'device-auth'
   );
 }
 

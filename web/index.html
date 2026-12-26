@@ -197,6 +197,19 @@
 
         <section class="account-grid" id="account-grid" aria-label="Accounts list"></section>
 
+        <section class="events-card" id="codex-panel" aria-label="Codex CLI accounts">
+          <div class="events-header">
+            <h3 data-i18n="codex_title">Codex CLI — quota tài khoản</h3>
+            <div class="codex-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-codex-capture" data-i18n="codex_capture">Lưu acc đang đăng nhập</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-codex-next" data-i18n="codex_next">Acc nhiều quota nhất</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-codex-refresh" data-i18n="codex_refresh">Đọc lại quota</button>
+            </div>
+          </div>
+          <p class="muted-small codex-note" id="codex-note" hidden></p>
+          <div class="account-grid" id="codex-grid"></div>
+        </section>
+
         <section class="events-card">
           <div class="events-header">
             <h3 data-i18n="events_title">Nhật ký hoạt động gần đây</h3>

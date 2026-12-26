@@ -18,7 +18,8 @@ Includes instant **macOS Keychain session switching** (no re-OAuth or `/logout`)
 - **Zero-Friction `agy` Auto-Failover (`gpool agy`)**:
   - Atomic `agy.lock` lease prevents Keychain races across concurrent terminals/agents.
   - Detects quota / rate-limit errors (`429`, `RESOURCE_EXHAUSTED`, `"resets in 3h 30m"`), parses exact reset times & model buckets (`pro`, `claude`, `opus`, `sonnet`, `flash`), puts the exhausted account on cooldown, activates the next ready account, and retries automatically.
-- **Built-in MCP Server (`gpool mcp`)**: Stdio JSON-RPC 2.0 server exposing 8 tools (`pool_status`, `agy_health`, `agy_acquire`, `agy_release`, `agy_report_quota`, `agy_clear_cooldown`, `agy_run`, `pool_analytics`) so Devin, Claude Code, Codex, Cursor, or any MCP agent can self-rotate accounts.
+- **Built-in MCP Server (`gpool mcp`)**: Stdio JSON-RPC 2.0 server exposing 11 tools (`pool_status`, `agy_health`, `agy_acquire`, `agy_release`, `agy_report_quota`, `agy_clear_cooldown`, `agy_run`, `pool_analytics`, `codex_status`, `codex_switch`, `codex_run`) so Devin, Claude Code, Codex, Cursor, or any MCP agent can self-rotate accounts.
+- **Codex CLI accounts too (`gpool codex`)**: 5h / weekly quota per ChatGPT login, account switching and quota failover. See the [guide](./docs/CLI-GUIDE.en.md#6-managing-codex-cli-accounts).
 - **AES-256-GCM Session Security**:
   - Encrypts stored `agy` session snapshots on disk using a single 256-bit master key in macOS Keychain (`google-one-pool`/`master-key`) with alias-bound AAD (`gpool agy-encrypt`).
   - Passphrase-encrypted portable backups (`scrypt` + `AES-256-GCM`) let you migrate metadata + `agy` sessions safely between Macs.
@@ -148,7 +149,8 @@ Add to your MCP client config (Devin CLI, Claude Code, Codex, Cursor, etc.):
 | `gpool agy-health` / `agy-encrypt` / `agy-onboard` / `agy-lock` | Health audit, AES-256-GCM encryption, 1/N onboarding, lock control |
 | `gpool stats [--days 7]` | Pool availability, usage & quota analytics |
 | `gpool run <alias> -- <cmd...>` | Run CLI with account context (`agy` Keychain/ADC or `GEMINI_CLI_HOME`) |
-| `gpool mcp` | Run stdio MCP server (8 tools) for AI agents |
+| `gpool codex [capture\|login\|use\|next\|run]` | Manage Codex CLI (ChatGPT) accounts and quota |
+| `gpool mcp` | Run stdio MCP server (11 tools) for AI agents |
 | `gpool daemon` / `dashboard` / `menubar` / `launchagent` | Manage background daemon, Web UI, macOS Menu Bar & auto-start |
 | `gpool export` / `import` | Metadata JSON or `scrypt` + `AES-256-GCM` encrypted portable backup (`--encrypted --with-sessions`) |
 

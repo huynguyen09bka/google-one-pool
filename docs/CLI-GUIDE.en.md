@@ -108,7 +108,7 @@ Configure any MCP-compatible coding agent (Devin CLI, Claude Code, Codex, Cursor
 }
 ```
 
-Available MCP tools (8):
+Available MCP tools (11; the three `codex_*` tools are described in section 6):
 1. `pool_status` — Pool summary, active account, Keychain owner, `agy.lock` lease, earliest cooldown end.
 2. `agy_health` — Snapshot health audit (`refresh_token`, expiry, email match, AES-256 status) & renewal alerts.
 3. `agy_acquire` — Pick best ready account (by `tag`, `bucket`, `policy`), acquire `agy.lock`, activate Keychain.
@@ -153,3 +153,35 @@ gpool import backup.gpool.enc
 - **`EPERM` / `EACCES` on `import-chrome`**: macOS TCC blocks Terminal from reading `~/Library/Application Support/Google/Chrome`. Use `gpool import-clipboard` after `⌘A` `⌘C` on `https://accounts.google.com/SignOutOptions` (no permissions needed), or grant Full Disk Access to Terminal.
 - **`agy-activate` refuses because `agy` is running**: Close `agy` / Antigravity first so it does not overwrite Keychain from RAM (or pass `--force` if certain).
 - **`agy.lock` stuck after an abrupt crash**: Stale locks (dead PID or expired TTL) are reclaimed automatically; you can also clear manually with `gpool agy-lock unlock`.
+
+---
+
+## 6. Managing Codex CLI Accounts
+
+The Codex pool is separate from the Google pool: each entry is one **ChatGPT** login of `codex`.
+
+```bash
+gpool codex capture                 # Save the account codex is signed in with (once)
+gpool codex login work              # Sign in one more account; the current one is untouched
+gpool codex                         # 5h / weekly quota used per account (alias: gpool cx)
+gpool codex use work                # Switch the account plain "codex" uses ("-" = previous)
+gpool codex next                    # Switch to the account with the most quota left
+gpool codex run -- exec "review PR" # On quota exhaustion, rotate and re-run from the start
+gpool codex run --alias work        # Open codex as "work" without changing the default
+```
+
+Press `C` in the TUI; the Web Dashboard and Menu Bar have a Codex section. MCP exposes `codex_status`, `codex_switch`, `codex_run`.
+
+**How it works**
+
+- Each account has its own `CODEX_HOME` at `~/.google-one-pool/codex-homes/<alias>/`. `config.toml`, sessions, skills and memories are symlinks to `~/.codex`, so `codex resume` sees every account's history.
+- `use` copies the target's `auth.json` into `~/.codex`. The outgoing account's newest token is written back first, and an unsaved login is saved automatically.
+- Quota is read through `codex app-server` (the same source as `/status`).
+
+**Caveats**
+
+- Do not switch with `codex logout`: it revokes the saved token. If you did, run `gpool codex login <alias>`.
+- After `use`, restart running `codex` sessions and IDE extensions to pick up the new account.
+- Avoid `use` on an account that another terminal is currently running through `codex run`.
+- Pooled `auth.json` files are **not encrypted** (mode `0600`, like Codex itself) and are **not part of `gpool export`**.
+- Only ChatGPT logins are supported (no API keys), with file-based credential storage (the default).

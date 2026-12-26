@@ -1454,3 +1454,15 @@ textarea:focus {
     bottom: 12px;
   }
 }
+
+/* Codex CLI pool */
+.codex-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.codex-note { margin: 0 0 12px; }
+#codex-grid { margin-bottom: 0; }
+#codex-grid .account-card-ident > * { display: block; overflow-wrap: anywhere; }
+.quota-row { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.quota-bar { height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.quota-fill { height: 100%; background: var(--success); }
+.quota-fill.is-high { background: var(--warning); }
+.quota-fill.is-full { background: var(--danger); }
+#codex-panel { margin-bottom: 18px; }

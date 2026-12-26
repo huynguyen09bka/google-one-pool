@@ -51,6 +51,27 @@ struct AccountsResponseDTO: Codable, Sendable {
     let agyStatus: AgyStatusDTO?
 }
 
+struct CodexWindowDTO: Codable, Sendable {
+    let used_percent: Double
+    let window_mins: Int?
+}
+
+struct CodexUsageDTO: Codable, Sendable {
+    let primary: CodexWindowDTO?
+    let secondary: CodexWindowDTO?
+}
+
+struct CodexAccountDTO: Codable, Sendable {
+    let alias: String
+    let state: String
+    let is_live: Bool
+    let usage: CodexUsageDTO?
+}
+
+struct CodexResponseDTO: Codable, Sendable {
+    let accounts: [CodexAccountDTO]
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
@@ -62,6 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var summary: SummaryDTO?
     private var settings: SettingsDTO?
     private var agyStatus: AgyStatusDTO?
+    private var codexAccounts: [CodexAccountDTO] = []
     private var daemonOnline = false
     private var statusMessage: String?
 
@@ -124,7 +146,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         Task {
             await refreshFromDaemon()
+            if !codexAccounts.isEmpty {
+                await postAction(path: "api/codex/refresh", body: ["maxAgeSeconds": 300])
+            }
         }
+    }
+
+    private func refreshCodexFromDaemon() async {
+        var req = URLRequest(url: baseURL.appendingPathComponent("api/codex"))
+        req.timeoutInterval = 3.0
+        if let token = readDaemonToken() {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let decoded = try? JSONDecoder().decode(CodexResponseDTO.self, from: data) else {
+            codexAccounts = []
+            return
+        }
+        codexAccounts = decoded.accounts
     }
 
     private func refreshFromDaemon() async {
@@ -149,6 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.agyStatus = decoded.agyStatus
             self.daemonOnline = true
             self.statusMessage = nil
+            await refreshCodexFromDaemon()
         } catch {
             markOffline()
         }
@@ -320,6 +360,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        if daemonOnline && !codexAccounts.isEmpty {
+            addCodexItems()
+        }
+
         menu.addItem(.separator())
 
         let sweepItem = NSMenuItem(
@@ -356,6 +400,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    private func addCodexItems() {
+        menu.addItem(.separator())
+        let header = NSMenuItem(title: tr("Codex CLI — quota đã dùng", "Codex CLI — quota used"), action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        for acc in codexAccounts {
+            let windows = [acc.usage?.primary, acc.usage?.secondary].compactMap { $0 }
+            let quota = windows.map { win -> String in
+                let mins = win.window_mins ?? 0
+                let name = mins == 10080 ? tr("tuần", "week") : "\(mins / 60)h"
+                return "\(name) \(Int(win.used_percent.rounded()))%"
+            }.joined(separator: " · ")
+            let icon: String
+            switch acc.state {
+            case "active": icon = "⚡"
+            case "ready": icon = "🟢"
+            case "cooldown", "exhausted": icon = "⏳"
+            default: icon = "🔴"
+            }
+            let title = "\(icon) \(acc.alias)" + (quota.isEmpty ? "" : " — \(quota)")
+            let item = NSMenuItem(title: title, action: #selector(handleSelectCodex(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = acc.alias
+            item.state = acc.is_live ? .on : .off
+            menu.addItem(item)
+        }
+
+        let next = NSMenuItem(
+            title: tr("Codex: chuyển sang acc nhiều quota nhất", "Codex: switch to most quota left"),
+            action: #selector(handleCodexNext),
+            keyEquivalent: ""
+        )
+        next.target = self
+        menu.addItem(next)
+    }
+
+    @objc private func handleSelectCodex(_ sender: NSMenuItem) {
+        guard let alias = sender.representedObject as? String else { return }
+        let encoded = alias.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? alias
+        Task {
+            await postAction(path: "api/codex/\(encoded)/use", body: [:])
+        }
+    }
+
+    @objc private func handleCodexNext() {
+        Task {
+            await postAction(path: "api/codex/next", body: [:])
+        }
     }
 
     private func iconForState(_ state: String) -> String {

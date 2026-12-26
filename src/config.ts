@@ -49,6 +49,8 @@ export interface PoolPaths {
   geminiHomesDir: string;
   agySessionsDir: string;
   agyLockPath: string;
+  codexHomesDir: string;
+  codexLockPath: string;
   pidPath: string;
   logPath: string;
   tokenPath: string;
@@ -67,6 +69,8 @@ export function resolvePaths(homeOverride?: string): PoolPaths {
     geminiHomesDir: path.join(homeDir, 'gemini-homes'),
     agySessionsDir: path.join(homeDir, 'agy-sessions'),
     agyLockPath: path.join(homeDir, 'agy.lock'),
+    codexHomesDir: path.join(homeDir, 'codex-homes'),
+    codexLockPath: path.join(homeDir, 'codex.lock'),
     pidPath: path.join(homeDir, 'daemon.pid'),
     logPath: path.join(homeDir, 'daemon.log'),
     tokenPath: path.join(homeDir, 'daemon.token'),
@@ -134,7 +138,7 @@ export function tokensEqual(a: string, b: string): boolean {
  * Ensures required directories exist with owner-only permissions (0o700).
  */
 export function ensureDirectories(paths: PoolPaths): void {
-  for (const dir of [paths.homeDir, paths.chromeProfilesDir, paths.geminiHomesDir, paths.agySessionsDir]) {
+  for (const dir of [paths.homeDir, paths.chromeProfilesDir, paths.geminiHomesDir, paths.agySessionsDir, paths.codexHomesDir]) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     try {
       fs.chmodSync(dir, 0o700);

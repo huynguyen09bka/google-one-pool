@@ -10,6 +10,8 @@ import {
   type AgySessionDeps,
 } from './agysession.ts';
 import { computePoolAnalytics } from './analytics.ts';
+import { CodexPool, type CodexPoolDeps } from './codex-pool.ts';
+import { isNonInteractiveCodexCommand, runCodexWithFailover, type CodexProcessRunner } from './codex-runner.ts';
 import { isAccountChromeRunning } from './chrome.ts';
 import { DEFAULT_HOST, readDaemonToken, validateBucketName, validateRotationPolicy, type PoolPaths } from './config.ts';
 import { PoolDB } from './db.ts';
@@ -41,6 +43,8 @@ export interface McpHandlerOptions {
   port?: number;
   agyDeps?: AgySessionDeps;
   processRunner?: AgyProcessRunner;
+  codexDeps?: CodexPoolDeps;
+  codexProcessRunner?: CodexProcessRunner;
   notifyDaemon?: boolean;
 }
 
@@ -177,6 +181,50 @@ const MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         days: { type: 'number', description: 'Số ngày thống kê (1–30, mặc định 7).' },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'codex_status',
+    description:
+      'Xem pool tài khoản Codex CLI (ChatGPT): quota đã dùng ở cửa sổ 5h / tuần, acc đang dùng, thời điểm mở lại.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        refresh: { type: 'boolean', description: 'Đọc quota mới nhất từ Codex (mặc định true).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'codex_switch',
+    description:
+      'Đổi tài khoản mà lệnh "codex" thường dùng. Bỏ trống alias để tự chọn acc còn nhiều quota nhất.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        alias: { type: 'string', description: 'Alias tài khoản Codex (tuỳ chọn).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'codex_run',
+    description:
+      'Chạy "codex exec" không tương tác trên một acc trong pool, tự xoay sang acc khác và chạy lại khi hết quota.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        args: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Tham số cho codex. Tự thêm "exec" nếu không bắt đầu bằng exec/review.',
+        },
+        alias: { type: 'string', description: 'Alias ưu tiên bắt đầu (bỏ trống để tự chọn).' },
+        max_retries: { type: 'number', description: 'Số acc thử tối đa (mặc định 3).' },
+        timeout_seconds: { type: 'number', description: 'Giới hạn thời gian mỗi lần chạy (mặc định 600s).' },
+      },
+      required: ['args'],
       additionalProperties: false,
     },
   },
@@ -488,6 +536,42 @@ export function createMcpHandler(options: McpHandlerOptions) {
         });
         if (shouldNotifyDaemon) void pingDaemonSync(paths, port);
         return result;
+      }
+
+      if (name === 'codex_status' || name === 'codex_switch' || name === 'codex_run') {
+        const pool = new CodexPool({ db, paths, deps: options.codexDeps });
+        try {
+          const alias = typeof args.alias === 'string' && args.alias.trim() ? args.alias.trim() : undefined;
+          if (name === 'codex_status') {
+            if (args.refresh === false) return { ok: true, ...pool.overview() };
+            const res = await pool.refresh();
+            return { ok: true, ...res.overview, errors: res.errors };
+          }
+          if (name === 'codex_switch') {
+            const switched = alias ? pool.use(alias) : await pool.next();
+            if (shouldNotifyDaemon) void pingDaemonSync(paths, port);
+            return { ok: true, ...switched };
+          }
+          const rawArgs = Array.isArray(args.args)
+            ? args.args.filter((x): x is string => typeof x === 'string')
+            : [];
+          const result = await runCodexWithFailover({
+            pool,
+            db,
+            args: isNonInteractiveCodexCommand(rawArgs) ? rawArgs : ['exec', ...rawArgs],
+            alias,
+            maxRetries: typeof args.max_retries === 'number' ? args.max_retries : 3,
+            timeoutSeconds: typeof args.timeout_seconds === 'number' ? args.timeout_seconds : 600,
+            interactive: false,
+            // stdout carries the MCP protocol.
+            mirrorStdio: false,
+            processRunner: options.codexProcessRunner,
+          });
+          if (shouldNotifyDaemon) void pingDaemonSync(paths, port);
+          return result;
+        } finally {
+          pool.close();
+        }
       }
 
       if (name === 'pool_analytics') {

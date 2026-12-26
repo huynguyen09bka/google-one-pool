@@ -1619,6 +1619,151 @@ function closeModal(id) {
   if (node) node.hidden = true;
 }
 
+// ── Codex CLI pool ───────────────────────────────────────
+
+let codexOverview = null;
+
+function setCodexOverview(data) {
+  codexOverview = data;
+  renderCodex();
+}
+
+async function loadCodex() {
+  try {
+    setCodexOverview(await api('/api/codex'));
+  } catch {
+    // Auth modal / offline state is handled elsewhere.
+  }
+}
+
+async function codexRequest(path, options, successMessage) {
+  await withBusy(`codex:${path}`, async () => {
+    try {
+      const data = await api(path, options);
+      if (data.errors?.length) {
+        showToast(data.errors.map((e) => `${e.alias}: ${e.error}`).join(' • '), 'error');
+      } else if (successMessage) {
+        showToast(successMessage(data), 'success');
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+    await loadCodex();
+  });
+}
+
+function refreshCodexQuota(maxAgeSeconds = 0) {
+  return codexRequest('/api/codex/refresh', { method: 'POST', body: JSON.stringify({ maxAgeSeconds }) });
+}
+
+function codexSwitched(data) {
+  const running = data.runningPids?.length ? ` ${t('codex_restart_hint')}` : '';
+  return `${t('codex_switched', { alias: data.account.alias })}${running}`;
+}
+
+function codexButton(label, className, onClick) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = `btn btn-sm ${className}`;
+  btn.textContent = label;
+  btn.addEventListener('click', onClick);
+  return btn;
+}
+
+function codexQuotaRow(win) {
+  const resetMs = win.resets_at ? Date.parse(win.resets_at) - Date.now() : null;
+  const used = resetMs !== null && resetMs <= 0 ? 0 : Math.round(win.used_percent);
+  const mins = win.window_mins;
+  const name = mins === 10080 ? t('codex_week') : mins >= 60 ? `${Math.round(mins / 60)}h` : `${mins ?? '?'}m`;
+
+  const row = document.createElement('div');
+  row.className = 'quota-row';
+  const label = document.createElement('span');
+  label.className = 'muted-small';
+  label.textContent = `${name} · ${used}%${used > 0 && resetMs > 0 ? ` · ${t('codex_resets_in', { time: formatDurationMs(resetMs) })}` : ''}`;
+  const bar = document.createElement('div');
+  bar.className = 'quota-bar';
+  const fill = document.createElement('div');
+  fill.className = `quota-fill${used >= 100 ? ' is-full' : used >= 80 ? ' is-high' : ''}`;
+  fill.style.width = `${Math.min(100, used)}%`;
+  bar.appendChild(fill);
+  row.append(label, bar);
+  return row;
+}
+
+function createCodexCard(acc) {
+  const path = `/api/codex/${encodeURIComponent(acc.alias)}`;
+  const card = document.createElement('article');
+  card.className = `account-card${acc.is_live ? ' is-active' : ''}`;
+
+  const head = document.createElement('div');
+  head.className = 'account-card-head';
+  const ident = document.createElement('div');
+  ident.className = 'account-card-ident';
+  const alias = document.createElement('strong');
+  alias.textContent = acc.alias;
+  const email = document.createElement('span');
+  email.className = 'muted-small';
+  email.textContent = [acc.email, acc.plan_type, acc.workspace_name].filter(Boolean).join(' · ');
+  ident.append(alias, email);
+  const badge = document.createElement('span');
+  const badgeKind = { active: 'active', ready: 'ready', cooldown: 'cooldown', exhausted: 'danger', needs_login: 'danger' };
+  badge.className = `badge badge-${badgeKind[acc.state]}`;
+  const left = acc.blocked_until ? Date.parse(acc.blocked_until) - Date.now() : 0;
+  badge.textContent = `${t(`codex_state_${acc.state}`)}${left > 0 ? ` · ${formatDurationMs(left)}` : ''}`;
+  head.append(ident, badge);
+
+  const quota = document.createElement('div');
+  const windows = [acc.usage?.primary, acc.usage?.secondary].filter(Boolean);
+  if (windows.length === 0) quota.textContent = t('codex_no_quota');
+  else quota.append(...windows.map(codexQuotaRow));
+
+  const actions = document.createElement('div');
+  actions.className = 'codex-actions';
+  const useBtn = codexButton(acc.is_live ? t('codex_in_use') : t('codex_use'), 'btn-secondary', () =>
+    codexRequest(`${path}/use`, { method: 'POST', body: '{}' }, codexSwitched),
+  );
+  useBtn.disabled = acc.is_live;
+  actions.append(useBtn);
+  if (acc.cooldown_until && Date.parse(acc.cooldown_until) > Date.now()) {
+    actions.append(
+      codexButton(t('codex_clear_cooldown'), 'btn-ghost', () => codexRequest(`${path}/cooldown`, { method: 'DELETE' })),
+    );
+  }
+  actions.append(
+    codexButton(t('codex_remove'), 'btn-ghost', () => {
+      if (window.confirm(t('codex_remove_confirm', { alias: acc.alias }))) {
+        void codexRequest(path, { method: 'DELETE' });
+      }
+    }),
+  );
+
+  card.append(head, quota, actions);
+  return card;
+}
+
+function renderCodex() {
+  if (!codexOverview) return;
+  const { accounts, live } = codexOverview;
+  const note = el('codex-note');
+  let text = '';
+  if (live.status === 'unmanaged') text = t('codex_unmanaged', { email: live.email });
+  else if (accounts.length === 0) text = t('codex_empty');
+  note.textContent = text;
+  note.hidden = !text;
+  el('codex-grid').replaceChildren(...accounts.map(createCodexCard));
+}
+
+function bindCodexEvents() {
+  el('btn-codex-capture').addEventListener('click', () =>
+    codexRequest('/api/codex/capture', { method: 'POST', body: '{}' }, (d) => t('codex_saved', { alias: d.account.alias })),
+  );
+  el('btn-codex-next').addEventListener('click', () =>
+    codexRequest('/api/codex/next', { method: 'POST', body: '{}' }, codexSwitched),
+  );
+  el('btn-codex-refresh').addEventListener('click', () => refreshCodexQuota());
+}
+
 function connectSSE() {
   if (sseSource) {
     try {
@@ -1647,6 +1792,7 @@ function connectSSE() {
 
   source.addEventListener('state_changed', (ev) => {
     setSseConnected();
+    void loadCodex();
     try {
       applySnapshot(JSON.parse(ev.data));
     } catch {
@@ -1671,6 +1817,7 @@ function initLanguage() {
     setLang(next);
     applyStaticI18n();
     renderAll();
+    renderCodex();
     try {
       const res = await api('/api/settings', {
         method: 'PATCH',
@@ -2302,3 +2449,6 @@ bindEvents();
 connectSSE();
 void refreshAll();
 startCooldownTicker();
+bindCodexEvents();
+void loadCodex().then(() => refreshCodexQuota(300));
+setInterval(() => void refreshCodexQuota(300), 5 * 60_000);

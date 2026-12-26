@@ -64,7 +64,16 @@ agy CLI Automation (Auto-Failover, Keychain, Encryption & MCP):
   gpool agy-lock <status|unlock>        Inspect or force-release the agy.lock concurrency lease
   gpool stats [--days 7] [--json]       7-day usage & quota analytics chart (alias: analytics)
   gpool run <alias> -- agy              Activate saved agy session (or GEMINI_CLI_HOME / ADC) and run command
-  gpool mcp                             Run stdio MCP server (8 tools) for AI Agents (Devin/Claude/Codex/Cursor)
+  gpool mcp                             Run stdio MCP server (11 tools) for AI Agents (Devin/Claude/Codex/Cursor)
+
+Codex CLI accounts (ChatGPT login):
+  gpool codex                           List accounts with live 5h / weekly quota (alias: gpool cx)
+  gpool codex capture [alias]           Save the account codex is signed in with
+  gpool codex login <alias>             Sign in one more account without touching the current one
+  gpool codex use <alias|#|->           Switch the account plain "codex" uses
+  gpool codex next                      Switch to the account with the most quota left
+  gpool codex run [--alias a] -- <args> Run codex on a pooled account; "exec" fails over automatically
+  gpool codex <cooldown|rm> <alias>     Manage pooled accounts
 
 Daemon, Web Dashboard & macOS:
   gpool daemon <start|stop|status|run>  Manage localhost:47891 HTTP daemon & Keep-Alive scheduler
@@ -120,7 +129,16 @@ Phiên agy CLI (Auto-Failover, Keychain, Mã hóa & MCP):
   gpool agy-lock <status|unlock>        Xem hoặc mở khóa agy.lock (chống xung đột Keychain giữa nhiều agent)
   gpool stats [--days 7] [--json]       Xem biểu đồ hiệu suất pool, lượt xoay vòng & tỷ lệ đụng quota
   gpool run <alias> -- agy              Tự nạp phiên đã lưu rồi chạy agy (với CLI khác: ADC / GEMINI_CLI_HOME)
-  gpool mcp                             Chạy MCP Server (stdio, 8 tools) cho AI Agents (Devin/Claude/Codex/Cursor)
+  gpool mcp                             Chạy MCP Server (stdio, 11 tools) cho AI Agents (Devin/Claude/Codex/Cursor)
+
+Tài khoản Codex CLI (đăng nhập ChatGPT):
+  gpool codex                           Danh sách acc kèm quota 5h / tuần đọc trực tiếp (alias: gpool cx)
+  gpool codex capture [alias]           Lưu acc codex đang đăng nhập
+  gpool codex login <alias>             Đăng nhập thêm acc khác, không đụng acc đang dùng
+  gpool codex use <alias|#|->           Đổi acc mà lệnh "codex" thường đang dùng
+  gpool codex next                      Chuyển sang acc còn nhiều quota nhất
+  gpool codex run [--alias a] -- <args> Chạy codex bằng acc trong pool; "exec" hết quota tự xoay acc
+  gpool codex <cooldown|rm> <alias>     Quản lý acc trong pool
 
 Daemon, Web Dashboard & macOS:
   gpool daemon <start|stop|status|run>  Quản lý dịch vụ nền & HTTP localhost:47891
@@ -211,9 +229,25 @@ Inspect the current agy.lock holder or force-unlock a stuck lease.`,
   stats: `gpool stats (alias: analytics) [--days 7] [--json]
 Display pool availability %, encryption coverage, N-day activity & quota chart, and per-account breakdown.`,
 
+  codex: `gpool codex <command> — Manage several Codex CLI accounts (ChatGPT login)
+  gpool codex [list] [--cached] [--json]   5h / weekly quota per account (read through "codex app-server")
+  gpool codex capture [alias]              Save the account codex is signed in with
+  gpool codex login <alias> [--device-auth]  Sign in one more account in its own home
+  gpool codex use <alias|#|-> [--force]    Switch the account plain "codex" uses ("-" = previous)
+  gpool codex next                         Switch to the account with the most quota left
+  gpool codex run [--alias a] [--max-retries 3] [--timeout s] -- <args>
+      "-- exec ...": on quota exhaustion, rotates and re-runs the command from the start.
+      Interactive: after you quit codex, gpool suggests "resume --last" on another account.
+      Several terminals can run different accounts at once; the default account is not changed.
+  gpool codex cooldown <alias> <hours|clear>
+  gpool codex rm <alias>
+
+Each account has its own CODEX_HOME under ~/.google-one-pool/codex-homes/ (auth.json is 0600, not encrypted,
+same as ~/.codex). config.toml and session history are shared. Do not use "codex logout" to switch: it revokes the saved token.`,
+
   mcp: `gpool mcp
 Start the zero-dependency Model Context Protocol (MCP) server over stdio (JSON-RPC 2.0).
-Exposes 8 tools: pool_status, agy_health, agy_acquire, agy_release, agy_report_quota, agy_clear_cooldown, agy_run, pool_analytics.`,
+Exposes 11 tools: pool_status, agy_health, agy_acquire, agy_release, agy_report_quota, agy_clear_cooldown, agy_run, pool_analytics, codex_status, codex_switch, codex_run.`,
 
   next: `gpool next [--agy] [--cooldown <h>] [--bucket <name>] [--tag <tag>] [--policy lru|round-robin|tier-first] [--force] [--no-open] [--json]
 Put active account on cooldown and rotate to the next ready account. Pass --agy to pick only agy-captured accounts and activate Keychain automatically.`,
@@ -306,9 +340,25 @@ Xem tiến trình/agent nào đang giữ khóa agy.lock hoặc ép mở khóa (u
   stats: `gpool stats (alias: analytics) [--days 7] [--json]
 Hiển thị thống kê hiệu suất toàn pool: tỷ lệ sẵn sàng, độ phủ mã hóa AES-256-GCM, biểu đồ hoạt động N ngày gần đây và bảng chi tiết từng tài khoản.`,
 
+  codex: `gpool codex <lệnh> — Quản lý nhiều tài khoản Codex CLI (đăng nhập ChatGPT)
+  gpool codex [list] [--cached] [--json]   Quota 5h / tuần của từng acc (đọc qua "codex app-server")
+  gpool codex capture [alias]              Lưu acc codex đang đăng nhập
+  gpool codex login <alias> [--device-auth]  Đăng nhập thêm acc trong thư mục riêng
+  gpool codex use <alias|#|-> [--force]    Đổi acc cho lệnh "codex" thường ("-" = acc trước)
+  gpool codex next                         Chuyển sang acc còn nhiều quota nhất
+  gpool codex run [--alias a] [--max-retries 3] [--timeout s] -- <args>
+      "-- exec ..." : hết quota thì tự xoay acc và chạy lại lệnh từ đầu.
+      Chế độ tương tác: thoát codex xong, gpool gợi ý lệnh "resume --last" bằng acc khác.
+      Nhiều terminal chạy nhiều acc cùng lúc được; không đổi acc mặc định.
+  gpool codex cooldown <alias> <giờ|clear>
+  gpool codex rm <alias>
+
+Mỗi acc có CODEX_HOME riêng trong ~/.google-one-pool/codex-homes/ (auth.json quyền 0600, không mã hóa,
+giống ~/.codex). config.toml và lịch sử session dùng chung. Đừng dùng "codex logout" để đổi acc: lệnh đó thu hồi token đã lưu.`,
+
   mcp: `gpool mcp
 Khởi chạy Model Context Protocol (MCP) Server qua stdio (JSON-RPC 2.0) cho AI Agents.
-8 tools: pool_status, agy_health, agy_acquire, agy_release, agy_report_quota, agy_clear_cooldown, agy_run, pool_analytics.`,
+11 tools: pool_status, agy_health, agy_acquire, agy_release, agy_report_quota, agy_clear_cooldown, agy_run, pool_analytics, codex_status, codex_switch, codex_run.`,
 
   next: `gpool next [--agy] [--cooldown <giờ>] [--bucket <name>] [--tag <tag>] [--policy lru|round-robin|tier-first] [--force] [--no-open]
 Đặt cooldown acc hiện tại và xoay sang acc sẵn sàng kế tiếp. Thêm --agy để chỉ chọn acc đã capture agy và nạp thẳng vào Keychain.`,
@@ -335,6 +385,7 @@ export function getCommandHelpText(locale: Locale, rawCmd: string): string | nul
     rotate: 'next',
     analytics: 'stats',
     language: 'lang',
+    cx: 'codex',
   };
   const key = aliases[rawCmd] ?? rawCmd;
   const map = locale === 'en' ? COMMAND_HELP_EN : COMMAND_HELP_VI;

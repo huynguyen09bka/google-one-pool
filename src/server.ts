@@ -26,6 +26,8 @@ import {
 } from './agysession.ts';
 import { computePoolAnalytics } from './analytics.ts';
 import { isAccountChromeRunning } from './chrome.ts';
+import type { CodexPoolDeps } from './codex-pool.ts';
+import { handleCodexApi } from './codex-routes.ts';
 import {
   DEFAULT_HOST,
   DEFAULT_PORT,
@@ -63,6 +65,7 @@ export interface CreateDaemonServerOptions {
   webDir?: string;
   discoverRoots?: BrowserScanRoot[];
   authToken?: string;
+  codexDeps?: CodexPoolDeps;
 }
 
 export interface DaemonServerHandle {
@@ -603,6 +606,20 @@ export function createDaemonServer(options: CreateDaemonServerOptions): DaemonSe
         const results = await options.keepalive.sweepAll();
         broadcast('state_changed', buildSnapshot());
         sendJson(res, 200, { ok: true, results });
+        return;
+      }
+
+      if (pathname === '/api/codex' || pathname.startsWith('/api/codex/')) {
+        const out = await handleCodexApi({
+          method,
+          pathname,
+          body: method === 'POST' ? await readJsonBody(req, true) : {},
+          db: options.db,
+          paths: options.paths,
+          deps: options.codexDeps,
+        });
+        if (out.changed) broadcast('state_changed', buildSnapshot());
+        sendJson(res, out.status, out.data);
         return;
       }
 
