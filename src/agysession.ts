@@ -78,9 +78,11 @@ export interface AccountRecordLike {
 
 export interface AgySessionDeps {
   securityRun?: SecurityRunner;
+  sourceSecurityRun?: SecurityRunner;
   listClients?: ProcessLister;
   osHome?: string;
   encrypt?: boolean;
+  skipMarker?: boolean;
 }
 
 export interface AgySessionSnapshot {
@@ -664,7 +666,8 @@ export function captureAgySession(
   deps?: AgySessionDeps,
 ): AgyCaptureResult {
   const { osHome } = resolveDeps(deps);
-  const live = readLiveCredential(deps);
+  const readDeps = deps?.sourceSecurityRun ? { ...deps, securityRun: deps.sourceSecurityRun } : deps;
+  const live = readLiveCredential(readDeps);
   if (!live) {
     throw new Error(
       `Chưa thấy phiên agy trong Keychain (item "${AGY_KEYCHAIN_SERVICE}"/"${AGY_UNIFIED_KEYCHAIN_ACCOUNT}"). ` +
@@ -686,7 +689,9 @@ export function captureAgySession(
 
   ensureSessionsDir(paths);
   const encrypted = writeSnapshotFile(snapshotFilePath(paths, account.alias), snapshot, deps);
-  writeMarker(paths, account.alias);
+  if (!deps?.skipMarker) {
+    writeMarker(paths, account.alias);
+  }
 
   return {
     ok: true,

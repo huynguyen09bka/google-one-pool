@@ -952,6 +952,29 @@ async function switchAccount(alias) {
         body: JSON.stringify({ openChrome: true }),
       });
       showToast(`Đã chuyển sang ${res.active.alias} và mở Chrome.`, 'success');
+
+      // "Switch" chỉ đổi acc đang chọn + Chrome. agy CLI đọc phiên từ Keychain nên
+      // phải nạp phiên agy thì CLI mới đổi theo — làm luôn nếu acc đã có snapshot.
+      const target = state.accounts.find((a) => a.alias === alias);
+      if (target?.agy_session?.captured && !target.agy_session.is_live_owner) {
+        try {
+          await api(`/api/accounts/${encodeURIComponent(alias)}/agy-activate`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          });
+          showToast(`Đã nạp phiên agy của ${alias} vào Keychain — mở lại agy là đúng acc.`, 'success');
+        } catch (agyErr) {
+          showToast(
+            `agy CLI CHƯA đổi: ${agyErr.message} (đóng hẳn agy rồi bấm "Nạp phiên agy").`,
+            'warn',
+          );
+        }
+      } else if (!target?.agy_session?.captured) {
+        showToast(
+          `${alias} chưa có phiên agy đã lưu nên agy CLI vẫn dùng acc cũ — đăng nhập agy bằng acc này rồi bấm "Lưu phiên agy".`,
+          'warn',
+        );
+      }
       await refreshAll();
     } catch (err) {
       showToast(`Lỗi chuyển tài khoản: ${err.message}`, 'error');

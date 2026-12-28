@@ -13,6 +13,7 @@ import {
   readKeychainBlob,
   type AgyCaptureResult,
   type AgySessionDeps,
+  type SecurityRunner,
 } from './agysession.ts';
 import type { PoolPaths } from './config.ts';
 import type { PoolDB } from './db.ts';
@@ -20,6 +21,76 @@ import { PoolSwitcher } from './switcher.ts';
 import type { AccountRecord, DiscoveredBrowserAccount } from './types.ts';
 
 const OAUTH_URL_REGEX = /https:\/\/accounts\.google\.com\/o\/oauth2\/[^\s"'<>)\]]+/gi;
+const PTY_RELAY_PY = [
+  'import os, pty, select, signal, sys',
+  'argv = sys.argv[1:]',
+  'pid, master = pty.fork()',
+  'if pid == 0:',
+  '  try:',
+  '    os.execvp(argv[0], argv)',
+  '  except OSError as exc:',
+  '    os.write(2, f"exec failed: {exc}\\n".encode())',
+  '  os._exit(127)',
+  'status, stdin_open = 1, True',
+  'while True:',
+  '  rlist = [master] + ([0] if stdin_open else [])',
+  '  try:',
+  '    r, _, _ = select.select(rlist, [], [], 0.5)',
+  '  except OSError:',
+  '    break',
+  '  if 0 in r:',
+  '    data = os.read(0, 65536)',
+  '    if data:',
+  '      try: os.write(master, data)',
+  '      except OSError: pass',
+  '    else:',
+  '      stdin_open = False',
+  '  if master in r:',
+  '    try: data = os.read(master, 65536)',
+  '    except OSError: break',
+  '    if not data: break',
+  '    os.write(1, data)',
+  '  try: wpid, st = os.waitpid(pid, os.WNOHANG)',
+  '  except ChildProcessError: break',
+  '  if wpid == pid:',
+  '    status = os.waitstatus_to_exitcode(st)',
+  '    break',
+  'try:',
+  '  wpid, st = os.waitpid(pid, os.WNOHANG)',
+  '  if wpid == pid: status = os.waitstatus_to_exitcode(st)',
+  '  else:',
+  '    os.kill(pid, signal.SIGKILL)',
+  '    os.waitpid(pid, 0)',
+  'except (OSError, ChildProcessError): pass',
+  'sys.exit(status)',
+].join('\n');
+
+/**
+ * Extracts the Google OAuth authorization code from either a raw pasted code
+ * or a full OAuth callback URL containing `?code=...`.
+ */
+export function extractOAuthCode(rawInput: string): string {
+  const trimmed = (rawInput || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const code = parsed.searchParams.get('code');
+      if (code) return code.trim();
+    } catch {
+      // Fall through to regex.
+    }
+  }
+  const codeMatch = /[?&]code=([^&\s]+)/i.exec(trimmed);
+  if (codeMatch) {
+    try {
+      return decodeURIComponent(codeMatch[1]).trim();
+    } catch {
+      return codeMatch[1].trim();
+    }
+  }
+  return trimmed;
+}
 
 /**
  * Extracts the first Google OAuth2 authorization URL from arbitrary CLI output or clipboard text.
@@ -317,6 +388,203 @@ export interface RunOnboardWizardOptions {
   onAccountCaptured?: (alias: string) => Promise<void> | void;
 }
 
+export function resolveExecutable(candidates: string[]): string | null {
+  for (const c of candidates) {
+    if (!c) continue;
+    if (path.isAbsolute(c)) {
+      try {
+        fs.accessSync(c, fs.constants.X_OK);
+        return c;
+      } catch {
+        continue;
+      }
+    }
+    for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+      if (!dir) continue;
+      const full = path.join(dir, c);
+      try {
+        fs.accessSync(full, fs.constants.X_OK);
+        return full;
+      } catch {
+        continue;
+      }
+    }
+  }
+  return null;
+}
+
+function createIsolatedKeychainRunner(tempHome: string): SecurityRunner {
+  const tempKeychain = path.join(tempHome, 'Library', 'Keychains', 'login.keychain-db');
+  return (args: string[], stdin?: string) => {
+    const finalArgs = args[0] === 'find-generic-password' ? [...args, tempKeychain] : args;
+    const res = spawnSync('/usr/bin/security', finalArgs, {
+      encoding: 'buffer',
+      timeout: 15_000,
+      env: { ...process.env, HOME: tempHome },
+      ...(stdin !== undefined ? { input: Buffer.from(stdin, 'utf8') } : {}),
+    });
+    return {
+      status: res.status ?? 1,
+      stdout: Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout ?? ''),
+      stderr: Buffer.isBuffer(res.stderr) ? res.stderr : Buffer.from(res.stderr ?? ''),
+    };
+  };
+}
+
+async function onboardSingleAccountIsolatedPty(options: {
+  db: PoolDB;
+  paths: PoolPaths;
+  account: AccountRecord;
+  switcher: PoolSwitcher;
+  agyBin: string;
+  pythonBin: string;
+  onAccountCaptured?: (alias: string) => Promise<void> | void;
+}): Promise<'captured' | 'skip' | 'quit' | 'retry'> {
+  const { db, paths, account, switcher, agyBin, pythonBin } = options;
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gpool-onboard-'));
+  let child: ReturnType<typeof spawn> | null = null;
+
+  try {
+    fs.mkdirSync(path.join(tempHome, '.gemini', 'antigravity-cli'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(tempHome, 'Library', 'Keychains'), { recursive: true, mode: 0o700 });
+    const kcRes = spawnSync('/usr/bin/security', ['create-keychain', '-p', '', 'login.keychain-db'], {
+      env: { ...process.env, HOME: tempHome },
+      stdio: 'ignore',
+    });
+    if (kcRes.status !== 0) {
+      throw new Error('Không tạo được Keychain tạm cho phiên đăng nhập OAuth.');
+    }
+
+    let output = '';
+    let exited = false;
+    let exitCode: number | null = null;
+    child = spawn(
+      pythonBin,
+      ['-c', PTY_RELAY_PY, agyBin, '--input-format', 'text', '--output-format', 'text', '--print', 'hi'],
+      {
+        env: { ...process.env, HOME: tempHome, BROWSER: 'echo' },
+        cwd: tempHome,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
+
+    const onChunk = (chunk: Buffer) => {
+      if (output.length < 128 * 1024) {
+        output += chunk.toString('utf8');
+      }
+    };
+    child.stdout?.on('data', onChunk);
+    child.stderr?.on('data', onChunk);
+    const exitPromise = new Promise<number>((resolve) => {
+      child!.once('close', (code) => {
+        exited = true;
+        exitCode = code ?? 1;
+        resolve(exitCode);
+      });
+      child!.once('error', () => {
+        exited = true;
+        exitCode = 1;
+        resolve(1);
+      });
+    });
+
+    // Wait up to 15s for agy to print the Google OAuth URL.
+    let oauthUrl: string | null = null;
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline && !exited) {
+      oauthUrl = extractGoogleOAuthUrl(output);
+      if (oauthUrl) break;
+      await sleepAbortable(80);
+    }
+
+    if (!oauthUrl) {
+      const tail = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim().slice(-240);
+      throw new Error(`agy không tạo được link OAuth${tail ? `: ${tail}` : '.'}`);
+    }
+
+    await switcher.openOAuthInAccount(account.alias, oauthUrl);
+    console.log(`  → Đã mở Chrome đăng nhập Google cho "${account.email}"!`);
+    console.log('  → Bấm "Allow" trên Chrome, copy mã xác nhận (hoặc URL callback) dán vào đây rồi nhấn Enter.');
+    console.log('  → Phím nhanh: [o]+Enter mở lại Chrome | [s]+Enter bỏ qua | [q]+Enter quay lại TUI');
+
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const askLine = (prompt: string) =>
+      new Promise<string>((resolve) => {
+        rl.question(prompt, (ans) => resolve(ans));
+      });
+
+    try {
+      while (true) {
+        const raw = await askLine('\n  Mã xác nhận (code): ');
+        const cmd = raw.trim().toLowerCase();
+        if (cmd === 'q' || cmd === 'quit') return 'quit';
+        if (cmd === 's' || cmd === 'skip') return 'skip';
+        if (cmd === 'o' || cmd === 'open') {
+          await switcher.openOAuthInAccount(account.alias, oauthUrl);
+          console.log(`  → Đã mở lại Chrome cho "${account.email}".`);
+          continue;
+        }
+        const code = extractOAuthCode(raw);
+        if (!code) continue;
+
+        if (exited) {
+          console.log('  ! Phiên agy đã quá 60s chờ — nhấn [r]+Enter để mở lại link mới.');
+          const nextCmd = (await askLine('  Chọn [r] thử lại / [s] bỏ qua / [q] thoát: ')).trim().toLowerCase();
+          if (nextCmd === 'q' || nextCmd === 'quit') return 'quit';
+          if (nextCmd === 's' || nextCmd === 'skip') return 'skip';
+          return 'retry';
+        }
+
+        console.log('  → Đang xác thực mã với Google...');
+        child.stdin?.write(`${code}\n`);
+        await Promise.race([exitPromise, sleepAbortable(20_000)]);
+
+        try {
+          const cap = captureAgySession(paths, account, {
+            osHome: tempHome,
+            sourceSecurityRun: createIsolatedKeychainRunner(tempHome),
+            skipMarker: true,
+            encrypt: true,
+          });
+          db.addEvent(
+            account.id,
+            account.alias,
+            'agy_onboard_captured',
+            `Auto-Onboard đã lưu phiên agy${cap.encrypted ? ' (AES-256-GCM)' : ''} cho ${account.alias}`,
+          );
+          console.log(
+            `  ✓ Đã lưu xong phiên agy cho "${account.alias}" (${cap.detected_email ?? account.email})!`,
+          );
+          await options.onAccountCaptured?.(account.alias);
+          return 'captured';
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.log(`  ! Chưa lưu được: ${msg}`);
+          const nextCmd = (await askLine('  Chọn [r] thử lại / [s] bỏ qua / [q] thoát: ')).trim().toLowerCase();
+          if (nextCmd === 'q' || nextCmd === 'quit') return 'quit';
+          if (nextCmd === 's' || nextCmd === 'skip') return 'skip';
+          return 'retry';
+        }
+      }
+    } finally {
+      rl.close();
+    }
+  } finally {
+    if (child && !child.killed) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore.
+      }
+    }
+    try {
+      fs.rmSync(tempHome, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+}
+
 /**
  * Interactive 1/N Auto-Onboard CLI Wizard for capturing agy sessions across multiple accounts.
  */
@@ -374,24 +642,93 @@ export async function runAgyOnboardWizard(options: RunOnboardWizardOptions): Pro
   const failed: Array<{ alias: string; reason: string }> = [];
   const switcher = options.switcher ?? new PoolSwitcher({ db, paths });
 
+  const agyBin =
+    process.platform === 'darwin' && !options.loginCommand
+      ? resolveExecutable([
+          process.env.AGY_BIN ?? '',
+          path.join(os.homedir(), '.local', 'bin', 'agy'),
+          path.join(os.homedir(), '.gemini', 'antigravity-cli', 'bin', 'agy'),
+          'agy',
+        ])
+      : null;
+  const pythonBin = agyBin ? resolveExecutable(['/usr/bin/python3', '/opt/homebrew/bin/python3', 'python3']) : null;
+  const useIsolatedPty = Boolean(agyBin && pythonBin);
+
   console.log(`\n=== Auto-Onboard phiên agy (${targets.length} tài khoản) ===`);
-  console.log(
-    autoLogin
-      ? 'gpool tự mở trang đăng nhập trong đúng Chrome profile — chỉ cần bấm "Allow" / "Cho phép".'
-      : 'Mở agy, gõ /login rồi copy link OAuth — gpool sẽ tự mở trong đúng Chrome profile và lưu phiên.',
-  );
-  console.log('Phím nhanh: [s]+Enter bỏ qua | [o]+Enter mở Chrome | [q]+Enter dừng');
+  if (useIsolatedPty) {
+    console.log('Cơ chế cô lập an toàn (KHÔNG đụng tài khoản agy đang chạy của bạn):');
+    console.log('  1. gpool tự mở Chrome đăng nhập Google cho từng tài khoản.');
+    console.log('  2. Bạn bấm "Allow" rồi copy/dán mã xác nhận vào đây → gpool tự mã hóa và lưu snapshot!\n');
+  } else {
+    console.log(
+      autoLogin
+        ? 'gpool tự mở trang đăng nhập trong đúng Chrome profile — chỉ cần bấm "Allow" / "Cho phép".'
+        : 'Mở agy, gõ /login rồi copy link OAuth — gpool sẽ tự mở trong đúng Chrome profile và lưu phiên.',
+    );
+    console.log('Phím nhanh: [s]+Enter bỏ qua | [o]+Enter mở Chrome | [q]+Enter dừng');
+  }
 
   try {
     for (let i = 0; i < targets.length; i += 1) {
       const acc = targets[i];
       console.log(`\n[${i + 1}/${targets.length}] Tài khoản: ${acc.alias} (${acc.email}) [${acc.profile_mode}]`);
 
+      if (useIsolatedPty && agyBin && pythonBin) {
+        let done = false;
+        let stopAll = false;
+        while (!done) {
+          try {
+            const outcome = await onboardSingleAccountIsolatedPty({
+              db,
+              paths,
+              account: acc,
+              switcher,
+              agyBin,
+              pythonBin,
+              onAccountCaptured: options.onAccountCaptured,
+            });
+            if (outcome === 'captured') {
+              captured.push(acc.alias);
+              done = true;
+            } else if (outcome === 'skip') {
+              skipped.push(acc.alias);
+              console.log(`  → Đã bỏ qua "${acc.alias}".`);
+              done = true;
+            } else if (outcome === 'quit') {
+              console.log('Đã tạm dừng Auto-Onboard Wizard.');
+              stopAll = true;
+              done = true;
+            }
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err);
+            failed.push({ alias: acc.alias, reason });
+            console.log(`  ! Lỗi onboard "${acc.alias}": ${reason}`);
+            done = true;
+          }
+        }
+        if (stopAll) break;
+        continue;
+      }
+
+      console.log('  → Phím nhanh: [o]+Enter mở Chrome | [s]+Enter bỏ qua | [q]+Enter quay lại TUI');
+
       const abortCtrl = new AbortController();
       let userAction = 'none' as 'none' | 'skip' | 'quit';
 
       const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
       const onLine = (line: string) => {
+        const pastedUrl = extractGoogleOAuthUrl(line);
+        if (pastedUrl) {
+          void switcher
+            .openOAuthInAccount(acc.alias, pastedUrl)
+            .then(() => {
+              console.log(`  → Đã mở link OAuth vào Chrome cho "${acc.alias}" (${acc.email}).`);
+            })
+            .catch((err) => {
+              console.log(`  ! Không mở được link OAuth: ${err instanceof Error ? err.message : String(err)}`);
+            });
+          return;
+        }
         const cmd = line.trim().toLowerCase();
         if (cmd === 'q' || cmd === 'quit') {
           userAction = 'quit';

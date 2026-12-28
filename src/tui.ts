@@ -20,6 +20,7 @@ import {
   extractEmailsFromText,
   generateUniqueAlias,
   getDefaultBrowserRoots,
+  type BrowserScanRoot,
 } from './browser-import.ts';
 import { isAccountChromeRunning } from './chrome.ts';
 import {
@@ -123,7 +124,7 @@ export interface FormField {
 
 export type TuiModal =
   | { type: 'menu'; title: string; subtitle?: string; items: MenuChoice[]; cursor: number; kind: 'cooldown' | 'import' | 'isolate' | 'system' }
-  | { type: 'input'; title: string; subtitle?: string; label: string; value: string; placeholder?: string; kind: 'rotate' | 'cooldown-custom' | 'oauth' | 'import-emails' | 'export-file' }
+  | { type: 'input'; title: string; subtitle?: string; label: string; value: string; placeholder?: string; kind: 'rotate' | 'cooldown-custom' | 'oauth' | 'import-emails' | 'export-file' | 'onboard-email' }
   | { type: 'form'; title: string; editingAlias: string | null; fields: FormField[]; cursor: number; error: string | null }
   | { type: 'confirm-delete'; alias: string; email: string; isIsolated: boolean; purgeProfile: boolean }
   | { type: 'confirm-force-agy'; alias: string; reason: string }
@@ -370,7 +371,7 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
   const lines: string[] = [];
 
   // ── Header ───────────────────────────────────────────────
-  lines.push(boxTop(`Google One Pool (gpool) — TUI [${lang.toUpperCase()}]`, width, ANSI.blue));
+  lines.push(boxTop(`Google One Pool (gpool) — agy TUI [${lang.toUpperCase()}]`, width, ANSI.blue));
 
   if (!snap) {
     lines.push(boxLine(paint(ANSI.yellow, tr('Đang tải dữ liệu pool...', 'Loading pool data...')), innerW, ANSI.blue));
@@ -379,31 +380,27 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
   }
 
   const daemonTag = snap.daemonOnline
-    ? paint(ANSI.brightGreen, '● Daemon Online')
-    : paint(ANSI.yellow, tr('○ Local DB (Daemon tắt)', '○ Local DB (Daemon off)'));
-  const kaTag = snap.keepalive.sweeping
-    ? paint(ANSI.cyan, tr('◌ Đang quét phiên...', '◌ Sweeping...'))
-    : snap.settings.keepalive_enabled
-      ? paint(ANSI.green, `Keep-Alive ${snap.settings.keepalive_interval_minutes}${tr('p', 'm')}`)
-      : paint(ANSI.gray, tr('Keep-Alive tắt', 'Keep-Alive off'));
+    ? paint(ANSI.brightGreen, '● Daemon')
+    : paint(ANSI.yellow, tr('○ Local', '○ Local'));
   const agyOwner = snap.agyStatus?.live_owner_alias
-    ? paint(ANSI.brightGreen, `agy: ${snap.agyStatus.live_owner_alias}`)
+    ? paint(ANSI.brightGreen + ANSI.bold, `★ agy Keychain: ${snap.agyStatus.live_owner_alias}`)
     : snap.agyStatus?.keychain_present
-      ? paint(ANSI.yellow, `agy: ${snap.agyStatus.live_email ?? tr('chưa lưu', 'uncaptured')}`)
-      : paint(ANSI.gray, tr('agy: trống', 'agy: empty'));
+      ? paint(ANSI.yellow, `⚠ agy Keychain: ${snap.agyStatus.live_email ?? tr('chưa lưu', 'uncaptured')} (${tr('chưa lưu', 'unsaved')})`)
+      : paint(ANSI.gray, tr('○ agy Keychain: trống', '○ agy Keychain: empty'));
   const lockTag =
     snap.agyLease && !snap.agyLease.stale
       ? `  │  ${paint(ANSI.yellow + ANSI.bold, `lock: ${snap.agyLease.holder}`)}`
       : '';
 
+  const capturedCount = snap.accounts.filter((a) => a.agy_session?.captured).length;
   const kpiParts = [
     `${tr('Tổng', 'Total')}: ${paint(ANSI.bold, String(snap.summary.total))}`,
     paint(ANSI.brightGreen, `${tr('Sẵn sàng', 'Ready')}: ${snap.summary.ready}`),
     paint(ANSI.yellow, `Cooldown: ${snap.summary.cooldown}`),
-    paint(ANSI.red, `${tr('Cần login', 'Needs login')}: ${snap.summary.needs_login + snap.summary.error}`),
+    paint(ANSI.cyan, `${tr('Đã lưu agy', 'agy saved')}: ${capturedCount}/${snap.summary.total}`),
   ];
 
-  lines.push(boxLine(`${daemonTag}  │  ${kaTag}  │  ${agyOwner}${lockTag}`, innerW, ANSI.blue));
+  lines.push(boxLine(`${agyOwner}  │  ${daemonTag}${lockTag}`, innerW, ANSI.blue));
   const filterInfo = `${tr('Lọc', 'Filter')}: ${paint(ANSI.cyan, formatFilterName(state.filterStatus, lang))}` +
     (state.searchQuery || state.searchActive
       ? `  │  ${tr('Tìm', 'Search')}: ${paint(ANSI.bold + ANSI.yellow, state.searchQuery)}${state.searchActive ? paint(ANSI.inverse, ' ') : ''}`
@@ -424,8 +421,8 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
   const clampedIdx = filtered.length > 0 ? Math.max(0, Math.min(state.selectedIndex, filtered.length - 1)) : 0;
   const selectedAcc = filtered[clampedIdx] ?? null;
 
-  // Reserve space: header(5) + table chrome(4) + detail(6) + notice(1) + footer(2) = 18
-  const detailLinesCount = 6;
+  // Reserve space: header(5) + table chrome(4) + detail(5) + notice(1) + footer(2) = 17
+  const detailLinesCount = 5;
   const footerLinesCount = 3;
   const availableTableRows = Math.max(4, height - lines.length - detailLinesCount - footerLinesCount - 4);
 
@@ -434,15 +431,14 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
   if (clampedIdx >= scrollOffset + availableTableRows) scrollOffset = clampedIdx - availableTableRows + 1;
   scrollOffset = Math.max(0, Math.min(scrollOffset, Math.max(0, filtered.length - availableTableRows)));
 
-  // Adaptive column widths
+  // Adaptive column widths (streamlined for agy)
   const prefixW = 3; // "▸★ " or "   "
-  const aliasW = width >= 110 ? 20 : 15;
-  const stateW = 14;
-  const modeW = width >= 100 ? 14 : 11;
-  const agyW = 12;
+  const aliasW = width >= 110 ? 22 : 16;
+  const stateW = 15;
+  const agyW = 14;
   const tagsW = width >= 115 ? 14 : 0;
-  const gaps = tagsW > 0 ? 6 : 5;
-  const emailW = Math.max(12, innerW - prefixW - aliasW - stateW - modeW - agyW - tagsW - gaps);
+  const gaps = tagsW > 0 ? 5 : 4;
+  const emailW = Math.max(14, innerW - prefixW - aliasW - stateW - agyW - tagsW - gaps);
 
   const tableTitle =
     filtered.length === snap.accounts.length
@@ -455,7 +451,6 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
     padRightWidth(paint(ANSI.bold + ANSI.gray, 'ALIAS'), aliasW),
     padRightWidth(paint(ANSI.bold + ANSI.gray, 'EMAIL'), emailW),
     padRightWidth(paint(ANSI.bold + ANSI.gray, tr('TRẠNG THÁI', 'STATUS')), stateW),
-    padRightWidth(paint(ANSI.bold + ANSI.gray, tr('CHẾ ĐỘ', 'MODE')), modeW),
     padRightWidth(paint(ANSI.bold + ANSI.gray, 'AGY'), agyW),
   ];
   if (tagsW > 0) headerCols.push(padRightWidth(paint(ANSI.bold + ANSI.gray, 'TAGS'), tagsW));
@@ -466,8 +461,8 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
     const emptyMsg =
       snap.accounts.length === 0
         ? tr(
-            'Chưa có tài khoản nào — nhấn [i] Nhập Chrome/Clipboard hoặc [+] Thêm thủ công',
-            'No accounts yet — press [i] Import Chrome/Clipboard or [+] Add account',
+            'Chưa có tài khoản nào — nhấn [+] Thêm acc hoặc [i] Lưu nhanh / Onboard agy',
+            'No accounts yet — press [+] Add account or [i] Quick save / Onboard agy',
           )
         : tr(
             'Không có tài khoản khớp bộ lọc — nhấn [f] đổi bộ lọc hoặc [Esc] xóa tìm kiếm',
@@ -489,17 +484,12 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
       const isSelected = absIdx === clampedIdx;
       const cursor = isSelected ? paint(ANSI.cyan + ANSI.bold, '▸') : ' ';
       const star = acc.is_active ? paint(ANSI.brightBlue + ANSI.bold, '★') : ' ';
-      const modeText =
-        acc.profile_mode === 'linked'
-          ? paint(ANSI.cyan, `Link:${acc.chrome_profile_name ?? 'Default'}`)
-          : paint(ANSI.gray, tr('Riêng', 'Isolated'));
 
       const rowParts = [
         `${cursor}${star} `,
         padRightWidth(isSelected ? paint(ANSI.bold + ANSI.white, acc.alias) : acc.alias, aliasW),
         padRightWidth(acc.email, emailW),
         padRightWidth(formatStateLabel(acc, lang), stateW),
-        padRightWidth(modeText, modeW),
         padRightWidth(formatAgyCell(acc, lang), agyW),
       ];
       if (tagsW > 0) {
@@ -530,11 +520,10 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
   if (!selectedAcc) {
     lines.push(
       boxLine(
-        paint(ANSI.gray, tr('Chọn một tài khoản để xem thông tin chi tiết và thao tác nhanh.', 'Select an account to view details and quick actions.')),
+        paint(ANSI.gray, tr('Chọn một tài khoản để xem thông tin và đổi phiên agy.', 'Select an account to view details and switch agy.')),
         innerW,
       ),
     );
-    lines.push(boxLine('', innerW));
     lines.push(boxLine('', innerW));
     lines.push(boxLine('', innerW));
   } else {
@@ -544,20 +533,7 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
       : '';
     lines.push(
       boxLine(
-        `${paint(ANSI.bold, selectedAcc.alias)} (${namePart}${selectedAcc.email})  │  ${selectedAcc.plan_tier}${renewalPart}`,
-        innerW,
-      ),
-    );
-    const chromeStr = selectedAcc.chrome_running
-      ? paint(ANSI.magenta, tr('Chrome đang mở', 'Chrome open'))
-      : paint(ANSI.gray, tr('Chrome đóng', 'Chrome closed'));
-    const modeDetail =
-      selectedAcc.profile_mode === 'linked'
-        ? `Link (${selectedAcc.chrome_profile_name ?? 'Default'})`
-        : `${tr('Profile riêng', 'Isolated')} (${selectedAcc.chrome_profile_dir})`;
-    lines.push(
-      boxLine(
-        `${tr('Chế độ', 'Mode')}: ${modeDetail}  │  ${chromeStr}  │  ${tr('Đã dùng', 'Uses')}: ${selectedAcc.use_count}  │  ${tr('Kiểm tra', 'Checked')}: ${formatTimeShort(selectedAcc.last_checked_at)}`,
+        `${paint(ANSI.bold, selectedAcc.alias)} (${namePart}${selectedAcc.email})  │  ${selectedAcc.plan_tier}  │  ${tr('Đã dùng', 'Uses')}: ${selectedAcc.use_count}${renewalPart}`,
         innerW,
       ),
     );
@@ -567,22 +543,22 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
         ? paint(
             ANSI.brightGreen,
             tr(
-              `★ Đang nạp trong Keychain (lưu lúc ${formatTimeShort(selectedAcc.agy_session.captured_at)})`,
+              `★ Đang chạy trong Keychain (lưu lúc ${formatTimeShort(selectedAcc.agy_session.captured_at)})`,
               `★ Active in Keychain (captured ${formatTimeShort(selectedAcc.agy_session.captured_at)})`,
             ),
           )
         : paint(
             ANSI.cyan,
             tr(
-              `● Đã lưu snapshot (${formatTimeShort(selectedAcc.agy_session.captured_at)}) — nhấn [a] để nạp hoặc [g] để chạy agy`,
-              `● Snapshot saved (${formatTimeShort(selectedAcc.agy_session.captured_at)}) — press [a] activate or [g] run agy`,
+              `● Đã lưu (${formatTimeShort(selectedAcc.agy_session.captured_at)}) — nhấn [Enter] để đổi sang acc này hoặc [g] chạy agy`,
+              `● Saved (${formatTimeShort(selectedAcc.agy_session.captured_at)}) — press [Enter] to switch or [g] to run agy`,
             ),
           )
       : paint(
           ANSI.yellow,
           tr(
-            'Chưa lưu phiên agy — đăng nhập agy rồi nhấn [c] để lưu',
-            'No agy snapshot — sign into agy then press [c] to capture',
+            '○ Chưa lưu phiên agy — đăng nhập agy rồi nhấn [c] (hoặc [i] → Auto-Onboard)',
+            '○ Not captured — sign into agy then press [c] (or [i] → Auto-Onboard)',
           ),
         );
     lines.push(boxLine(`${tr('Phiên agy', 'agy session')}: ${agyDetail}`, innerW));
@@ -602,16 +578,18 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
         .join(', ');
       extraParts.push(paint(ANSI.yellow, `${tr('CD nhóm', 'Buckets')}: ${bStr}`));
     }
-    if (selectedAcc.proxy_url) extraParts.push(`Proxy: ${selectedAcc.proxy_url}`);
     if (selectedAcc.notes) extraParts.push(`${tr('Ghi chú', 'Notes')}: ${selectedAcc.notes}`);
-    if (selectedAcc.session_detail && (selectedAcc.session_status === 'needs_login' || selectedAcc.session_status === 'error')) {
-      extraParts.push(paint(ANSI.red, selectedAcc.session_detail));
-    }
     lines.push(
       boxLine(
         extraParts.length > 0
           ? extraParts.join('  │  ')
-          : paint(ANSI.gray, `${tr('Lệnh nhanh', 'Quick cmd')}: gpool agy --alias ${selectedAcc.alias}`),
+          : paint(
+              ANSI.gray,
+              tr(
+                '[Enter/s] Đổi agy  •  [g] Chạy agy  •  [n] Xoay acc kế  •  [c] Lưu phiên  •  [x] Cooldown',
+                '[Enter/s] Switch agy  •  [g] Run agy  •  [n] Next agy  •  [c] Capture  •  [x] Cooldown',
+              ),
+            ),
         innerW,
       ),
     );
@@ -672,64 +650,52 @@ function renderNoticeAndFooter(state: TuiState, width: number, inModal: boolean)
 
   const lang: Locale = state.locale ?? state.snapshot?.settings?.language ?? 'vi';
   const tr = (vi: string, en: string) => pick(lang, vi, en);
-  const k = (key: string, label: string) => `${paint(ANSI.cyan + ANSI.bold, `[${key}]`)}${paint(ANSI.gray, label)}`;
+  const k = (key: string, label: string) => `${paint(ANSI.cyan + ANSI.bold, `[${key}]`)} ${paint(ANSI.gray, label)}`;
   const compact = width < 105;
   const row1 = compact
     ? [
         k('↑↓', tr('Chọn', 'Nav')),
-        k('s', 'Switch'),
-        k('g', 'agy'),
-        k('a', tr('Nạp', 'Act')),
-        k('c', tr('Lưu', 'Cap')),
-        k('N', tr('agyKế', 'Next')),
-        k('o', 'Chrome'),
+        k('Enter/s', tr('Đổi agy', 'Switch')),
+        k('g', tr('Chạy agy', 'Run')),
+        k('n', tr('Xoay kế', 'Next')),
+        k('c', tr('Lưu phiên', 'Capture')),
         k('x', 'CD'),
         k('p', 'Check'),
         k('C', 'Codex'),
-      ].join(' ')
+      ].join('  ')
     : [
-        k('↑↓/jk', tr('Chọn', 'Nav')),
-        k('s', 'Switch'),
+        k('↑↓', tr('Chọn', 'Nav')),
+        k('Enter/s', tr('Đổi agy', 'Switch agy')),
         k('g', tr('Chạy agy', 'Run agy')),
-        k('a', tr('Nạp agy', 'Activate')),
-        k('c', tr('Lưu agy', 'Capture')),
-        k('N', tr('agy Kế', 'agy Next')),
-        k('o', 'Chrome'),
+        k('n', tr('Xoay acc kế', 'Next agy')),
+        k('c', tr('Lưu phiên', 'Capture')),
         k('x', 'Cooldown'),
         k('p', 'Check'),
         k('H', tr('Sức khỏe', 'Health')),
         k('U', tr('Thống kê', 'Stats')),
         k('C', 'Codex'),
-      ].join(' ');
+      ].join('  ');
   const row2 = compact
     ? [
         k('+', tr('Thêm', 'Add')),
-        k('i', tr('Nhập', 'Imp')),
-        k('t', tr('Tách', 'Iso')),
+        k('i', tr('Lưu nhanh', 'Onboard')),
+        k('H', tr('Sức khỏe', 'Health')),
         k('e', tr('Sửa', 'Edit')),
         k('d', tr('Xóa', 'Del')),
         k('/', tr('Tìm', 'Find')),
-        k('f', tr('Lọc', 'Flt')),
-        k('L', lang === 'vi' ? 'EN' : 'VI'),
-        k('D', 'Menu'),
-        k('?', 'Help'),
+        k('?', tr('Khác', 'More')),
         k('q', tr('Thoát', 'Quit')),
       ].join(' ')
     : [
-        k('+', tr('Thêm', 'Add')),
-        k('i', tr('Nhập Chrome', 'Import')),
-        k('t', tr('Tách riêng', 'Isolate')),
-        k('u', 'OAuth'),
+        k('+', tr('Thêm acc', 'Add')),
+        k('i', tr('Lưu nhanh / Onboard', 'Quick Save / Onboard')),
+        k('H', tr('Sức khỏe', 'Health')),
         k('e', tr('Sửa', 'Edit')),
         k('d', tr('Xóa', 'Del')),
         k('/', tr('Tìm', 'Search')),
-        k('f', tr('Lọc', 'Filter')),
-        k('L', lang === 'vi' ? 'Lang:EN' : 'Lang:VI'),
-        k('v', 'Log'),
-        k('D', tr('Hệ thống', 'System')),
-        k('?', 'Help'),
+        k('?', tr('Phím khác', 'More')),
         k('q', tr('Thoát', 'Quit')),
-      ].join(' ');
+      ].join('  ');
   out.push(truncateWidth(' ' + row1, width));
   out.push(truncateWidth(' ' + row2, width));
   return out;
@@ -785,8 +751,15 @@ function renderModal(state: TuiState, width: number, maxBodyRows: number): strin
       ),
     );
     out.push(boxSep(width, ANSI.cyan));
-    for (let i = 0; i < modal.fields.length; i += 1) {
-      const f = modal.fields[i];
+    const maxFieldRows = Math.max(4, maxBodyRows - (modal.error ? 6 : 4));
+    let startIdx = 0;
+    if (modal.fields.length > maxFieldRows) {
+      startIdx = Math.max(0, Math.min(modal.cursor - Math.floor(maxFieldRows / 2), modal.fields.length - maxFieldRows));
+    }
+    const visibleFields = modal.fields.slice(startIdx, startIdx + maxFieldRows);
+    for (let offset = 0; offset < visibleFields.length; offset += 1) {
+      const i = startIdx + offset;
+      const f = visibleFields[offset];
       const active = i === modal.cursor;
       const mark = active ? paint(ANSI.cyan + ANSI.bold, '▸ ') : '  ';
       const labelStr = padRightWidth((active ? paint(ANSI.bold, f.label) : f.label) + (f.required ? '*' : ''), 24);
@@ -1073,24 +1046,24 @@ function renderModal(state: TuiState, width: number, maxBodyRows: number): strin
   // Help modal
   const helpEntries: Array<[string, string, string]> = [
     ['↑/↓ hoặc j/k', 'Di chuyển chọn tài khoản (1-9 nhảy nhanh)', 'gpool list'],
-    ['Enter hoặc s', 'Chọn (Switch) tài khoản & mở Chrome Profile', 'gpool switch <alias>'],
-    ['S (Shift+s)', 'Chọn (Switch) tài khoản KHÔNG mở Chrome', 'gpool switch <alias> --no-open'],
+    ['Enter hoặc s', 'Đổi ngay sang acc này & nạp agy vào Keychain (không mở Chrome)', 'gpool agy-activate <alias>'],
+    ['S (Shift+s)', 'Chọn (Switch) tài khoản & mở Chrome Profile', 'gpool switch <alias>'],
     ['g', 'Nạp phiên agy & chạy trực tiếp lệnh agy CLI', 'gpool run <alias> -- agy'],
-    ['a', 'Nạp phiên agy đã lưu vào macOS Keychain', 'gpool agy-activate <alias>'],
+    ['a', 'Nạp phiên agy đã lưu vào macOS Keychain (chỉ nạp, không đổi chọn)', 'gpool agy-activate <alias>'],
     ['c', 'Lưu phiên agy đang đăng nhập vào tài khoản', 'gpool agy-capture <alias>'],
     ['C', 'Pool Codex CLI: quota, đổi acc, chạy codex', 'gpool codex'],
     ['A / H / U', 'Trạng thái agy / Sức khỏe + Mã hóa AES-256 / Thống kê 7 ngày', 'gpool agy-status / agy-health / stats'],
     ['n / N', 'Xoay acc (+Chrome) / Xoay nhanh agy kế tiếp & nạp Keychain', 'gpool next / agy-next'],
     ['o / l', 'Mở Chrome Profile / Mở trang đăng nhập điền sẵn email', 'gpool open / login <alias>'],
     ['u', 'Mở link OAuth (tự lấy từ Clipboard) vào đúng profile', 'gpool auth <alias> [url]'],
-    ['x', 'Đặt cooldown (+1h/+5h/+24h/+7d/tùy chỉnh) hoặc gỡ', 'gpool cooldown <alias> 5'],
+    ['x', 'Đặt cooldown (+1h/+5h/+24h/bucket/tùy chỉnh) hoặc gỡ', 'gpool cooldown <alias> 5'],
     ['p / P', 'Kiểm tra phiên 1 acc / Quét giữ phiên toàn bộ pool', 'gpool check [alias]'],
-    ['+', 'Thêm tài khoản mới bằng form tương tác', 'gpool add <alias> <email>'],
-    ['i', 'Nhập nhanh từ Chrome / Clipboard SignOutOptions / danh sách', 'gpool import-chrome / clipboard'],
+    ['+', 'Thêm tài khoản mới gọn (chỉ Email + Alias, tự gắn Chrome)', 'gpool add <alias> <email>'],
+    ['i', 'Lưu nhanh acc agy đang chạy / Auto-Onboard / Nhập từ Chrome / Clipboard', 'gpool agy-onboard / import-chrome'],
     ['t', 'Tách tài khoản Link sang Chrome profile riêng độc lập', 'gpool isolate <alias|--all>'],
     ['e / d', 'Sửa thông tin / Xóa tài khoản khỏi pool', 'gpool edit / rm <alias>'],
     ['/ và f', 'Tìm kiếm trực tiếp và lọc theo trạng thái', 'gpool list -q ... --status ...'],
-    ['v / D / r', 'Xem nhật ký / Quản lý Daemon-Web-MenuBar / Làm mới', 'gpool daemon / dashboard'],
+    ['v / L / D / r', 'Xem nhật ký / Đổi ngôn ngữ VI↔EN / Daemon-Web-MenuBar / Làm mới', 'gpool daemon / dashboard'],
     ['? / q', 'Mở bảng hướng dẫn này / Thoát TUI', 'gpool help [command]'],
   ];
 
@@ -1266,6 +1239,118 @@ async function fetchSnapshot(paths: PoolPaths, port: number): Promise<TuiSnapsho
   }
 }
 
+export function hasLinkedCookies(userDataDir: string, profileName: string): boolean {
+  try {
+    fs.statSync(path.join(path.resolve(userDataDir), profileName, 'Cookies'));
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EPERM' || code === 'EACCES';
+  }
+}
+
+export function resolveBrowserRootByName(browserName: string): BrowserScanRoot {
+  const roots = getDefaultBrowserRoots();
+  if (browserName.toLowerCase().includes('brave')) {
+    return roots.find((r) => r.browser.toLowerCase().includes('brave')) ?? roots[0];
+  }
+  return roots[0];
+}
+
+export function buildAccountFormFields(existing: AccountView | null): FormField[] {
+  return [
+    {
+      key: 'email',
+      label: 'Email Google',
+      value: existing?.email ?? '',
+      placeholder: 'ten@gmail.com',
+      required: true,
+    },
+    {
+      key: 'alias',
+      label: 'Alias (tên ngắn)',
+      value: existing?.alias ?? '',
+      placeholder: existing ? 'bắt buộc' : 'để trống = tự tạo từ email',
+      required: Boolean(existing),
+    },
+    { key: 'plan_tier', label: 'Gói cước', value: existing?.plan_tier ?? 'Google AI Pro', options: VALID_PLAN_TIERS },
+    { key: 'tags', label: 'Tags (dấu phẩy)', value: existing ? existing.tags.join(', ') : 'pro', placeholder: 'pro, work' },
+    { key: 'notes', label: 'Ghi chú', value: existing?.notes ?? '', placeholder: 'Tuỳ chọn' },
+  ];
+}
+
+export function resolveAccountFormPayload(options: {
+  fields: FormField[];
+  existing: AccountView | null;
+  existingAliases: Set<string>;
+  checkCookies?: (userDataDir: string, profileName: string) => boolean;
+}): {
+  alias: string;
+  email: string;
+  profileMode: ProfileMode;
+  hasLinkedCookies: boolean;
+  payload: Record<string, unknown>;
+} {
+  const val = (k: string) => options.fields.find((f) => f.key === k)?.value.trim() ?? '';
+  const rawEmail = val('email');
+  if (!rawEmail) {
+    throw new Error('Cần nhập Email Google.');
+  }
+  const email = validateEmail(rawEmail);
+  const rawAlias = val('alias');
+
+  let alias: string;
+  if (options.existing) {
+    if (!rawAlias) throw new Error('Alias không được để trống.');
+    alias = validateAlias(rawAlias);
+  } else if (rawAlias) {
+    alias = validateAlias(rawAlias);
+  } else {
+    alias = generateUniqueAlias(email, options.existingAliases);
+  }
+
+  const profileMode: ProfileMode = options.existing ? options.existing.profile_mode : 'linked';
+  const defaultRoot = resolveBrowserRootByName('Google Chrome').userDataDir;
+  const userDataDir =
+    profileMode === 'linked' ? (options.existing?.chrome_user_data_dir || defaultRoot) : null;
+  const profileName =
+    profileMode === 'linked' ? validateChromeProfileName(options.existing?.chrome_profile_name || 'Default') : null;
+  const checkCookiesFn = options.checkCookies ?? hasLinkedCookies;
+  const linkedCookies = Boolean(
+    profileMode === 'linked' && userDataDir && profileName && checkCookiesFn(userDataDir, profileName),
+  );
+
+  const basePayload: Record<string, unknown> = {
+    alias,
+    email,
+    display_name: options.existing?.display_name ?? '',
+    plan_tier: val('plan_tier') as PlanTier,
+    tags: val('tags').split(',').map((t) => t.trim()).filter(Boolean),
+    renewal_date: options.existing?.renewal_date ?? null,
+    proxy_url: options.existing?.proxy_url ?? null,
+    notes: val('notes'),
+    profile_mode: profileMode,
+    chrome_user_data_dir: userDataDir,
+    chrome_profile_name: profileName,
+    google_authuser: profileMode === 'linked' ? (options.existing?.google_authuser || email) : null,
+  };
+
+  if (!options.existing && profileMode === 'linked') {
+    basePayload.initial_session_status = linkedCookies ? 'live' : 'unknown';
+    basePayload.initial_session_detail = linkedCookies
+      ? `Liên kết trực tiếp Chrome (${profileName}) — sẵn sàng dùng ngay`
+      : `Chế độ Link (${profileName})`;
+  }
+
+  return {
+    alias,
+    email,
+    profileMode,
+    hasLinkedCookies: linkedCookies,
+    payload: basePayload,
+  };
+}
+
 async function runBulkImportLocalOrDaemon(
   payload: {
     mode: ProfileMode;
@@ -1340,13 +1425,7 @@ async function runBulkImportLocalOrDaemon(
       if (typeof item.has_cookies === 'boolean') {
         hasCookies = item.has_cookies;
       } else {
-        try {
-          fs.statSync(path.join(path.resolve(userDataDir), profileName, 'Cookies'));
-          hasCookies = true;
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException)?.code;
-          hasCookies = code === 'EPERM' || code === 'EACCES';
-        }
+        hasCookies = hasLinkedCookies(userDataDir, profileName);
       }
       try {
         const rec = db.createAccount({
@@ -1538,6 +1617,61 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
 
   // ── Action Implementations ───────────────────────────────
 
+  const captureAgyForAlias = async (alias: string) => {
+    if (await isDaemonAlive(port)) {
+      return await callDaemon<{ alias: string; detected_email: string | null; warning?: string }>(
+        port,
+        `/api/accounts/${encodeURIComponent(alias)}/agy-capture`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+    }
+    const db = new PoolDB(paths);
+    try {
+      const acc = db.getAccount(alias);
+      if (!acc) throw new Error(`Không tìm thấy "${alias}".`);
+      const res = captureAgySession(paths, acc, { encrypt: process.platform === 'darwin' });
+      db.addEvent(acc.id, acc.alias, 'agy_session_captured', `Đã lưu phiên đăng nhập agy của ${acc.alias}`);
+      return res;
+    } finally {
+      db.close();
+    }
+  };
+
+  const activateAgyForAlias = async (alias: string, force: boolean) => {
+    if (await isDaemonAlive(port)) {
+      return await callDaemon<{ alias: string; recaptured_alias: string | null }>(
+        port,
+        `/api/accounts/${encodeURIComponent(alias)}/agy-activate`,
+        { method: 'POST', body: JSON.stringify({ force }) },
+      );
+    }
+    const db = new PoolDB(paths);
+    try {
+      const acc = db.getAccount(alias);
+      if (!acc) throw new Error(`Không tìm thấy "${alias}".`);
+      return await useAgyAccount(db, paths, acc, { force });
+    } finally {
+      db.close();
+    }
+  };
+
+  const confirmLoginForAlias = async (alias: string) => {
+    if (await isDaemonAlive(port)) {
+      await callDaemon(port, `/api/accounts/${encodeURIComponent(alias)}/confirm-login`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      return;
+    }
+    const db = new PoolDB(paths);
+    try {
+      const sw = new PoolSwitcher({ db, paths });
+      sw.confirmLogin(alias);
+    } finally {
+      db.close();
+    }
+  };
+
   const doSwitch = async (alias: string, openChrome: boolean) => {
     await runAction(`Đang chuyển sang "${alias}"...`, async () => {
       if (await isDaemonAlive(port)) {
@@ -1554,7 +1688,46 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
           db.close();
         }
       }
-      setNotice(`Đã chuyển sang "${alias}"${openChrome ? ' và mở Chrome' : ''}.`, 'success');
+
+      const target = state.snapshot?.accounts.find((a) => a.alias === alias);
+      if (target?.agy_session?.captured && !target.agy_session.is_live_owner) {
+        try {
+          const actRes = await activateAgyForAlias(alias, false);
+          setNotice(
+            `Đã chuyển sang "${alias}"${openChrome ? ' + mở Chrome' : ''} và nạp phiên agy vào Keychain` +
+              `${actRes.recaptured_alias ? ` (cập nhật "${actRes.recaptured_alias}")` : ''}.`,
+            'success',
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/tiến trình agy/i.test(msg)) {
+            state.modal = { type: 'confirm-force-agy', alias, reason: msg };
+            setNotice(
+              `Đã chuyển Chrome sang "${alias}", nhưng agy đang chạy nên Keychain chưa đổi — đóng agy rồi nhấn [r] hoặc [F].`,
+              'warn',
+            );
+          } else {
+            setNotice(`Đã chuyển Chrome sang "${alias}", nhưng chưa nạp được agy: ${msg}`, 'warn');
+          }
+        }
+      } else if (target?.agy_session?.is_live_owner) {
+        setNotice(
+          `Đã chuyển sang "${alias}"${openChrome ? ' và mở Chrome' : ''} (agy Keychain đang dùng acc này).`,
+          'success',
+        );
+      } else {
+        setNotice(
+          `Đã chuyển sang "${alias}"${openChrome ? ' và mở Chrome' : ''}, nhưng chưa lưu phiên agy — đăng nhập agy rồi nhấn [c].`,
+          'warn',
+        );
+      }
+    });
+  };
+
+  const doConfirmLogin = async (alias: string) => {
+    await runAction(`Đang xác nhận "${alias}" đã đăng nhập...`, async () => {
+      await confirmLoginForAlias(alias);
+      setNotice(`Đã chuyển "${alias}" sang trạng thái Live / Sẵn sàng.`, 'success');
     });
   };
 
@@ -1585,24 +1758,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
 
   const doAgyCapture = async (alias: string) => {
     await runAction(`Đang lưu phiên agy vào "${alias}"...`, async () => {
-      let res;
-      if (await isDaemonAlive(port)) {
-        res = await callDaemon<{ alias: string; detected_email: string | null; warning?: string }>(
-          port,
-          `/api/accounts/${encodeURIComponent(alias)}/agy-capture`,
-          { method: 'POST', body: JSON.stringify({}) },
-        );
-      } else {
-        const db = new PoolDB(paths);
-        try {
-          const acc = db.getAccount(alias);
-          if (!acc) throw new Error(`Không tìm thấy "${alias}".`);
-          res = captureAgySession(paths, acc, { encrypt: process.platform === 'darwin' });
-          db.addEvent(acc.id, acc.alias, 'agy_session_captured', `Đã lưu phiên đăng nhập agy của ${acc.alias}`);
-        } finally {
-          db.close();
-        }
-      }
+      const res = await captureAgyForAlias(alias);
       setNotice(
         `Đã lưu phiên agy vào "${res.alias}"${res.detected_email ? ` (${res.detected_email})` : ''}.${res.warning ? ` ${res.warning}` : ''}`,
         res.warning ? 'warn' : 'success',
@@ -1613,23 +1769,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
   const doAgyActivate = async (alias: string, force = false) => {
     await runAction(`Đang nạp phiên agy của "${alias}"...`, async () => {
       try {
-        let res;
-        if (await isDaemonAlive(port)) {
-          res = await callDaemon<{ alias: string; recaptured_alias: string | null }>(
-            port,
-            `/api/accounts/${encodeURIComponent(alias)}/agy-activate`,
-            { method: 'POST', body: JSON.stringify({ force }) },
-          );
-        } else {
-          const db = new PoolDB(paths);
-          try {
-            const acc = db.getAccount(alias);
-            if (!acc) throw new Error(`Không tìm thấy "${alias}".`);
-            res = await useAgyAccount(db, paths, acc, { force });
-          } finally {
-            db.close();
-          }
-        }
+        const res = await activateAgyForAlias(alias, force);
         state.modal = null;
         setNotice(
           `Đã nạp phiên agy "${res.alias}" vào Keychain${res.recaptured_alias ? ` (đã cập nhật snapshot "${res.recaptured_alias}")` : ''}.`,
@@ -1696,10 +1836,23 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     setNotice(`Đã quay lại TUI sau khi chạy agy (${alias}).`, 'info');
   };
 
-  const doRotateNext = async (cooldownHours: number, activateAgy = false) => {
+  const doRotateNext = async (cooldownHours: number, activateAgy = true) => {
     await runAction(
-      activateAgy ? 'Đang xoay vòng và nạp phiên agy kế tiếp...' : 'Đang xoay vòng sang tài khoản sẵn sàng kế tiếp...',
+      activateAgy ? 'Đang xoay vòng sang phiên agy kế tiếp...' : 'Đang xoay vòng sang tài khoản sẵn sàng kế tiếp...',
       async () => {
+        if (activateAgy) {
+          const agySt = (await isDaemonAlive(port))
+            ? await callDaemon<AgyStatusResult>(port, '/api/agy/status')
+            : getAgySessionStatus(paths);
+          if (agySt.running_clients.length > 0) {
+            setNotice(
+              `Đang có agy chạy (${agySt.running_clients.join('; ')}) — đóng agy trước rồi nhấn [n] để xoay acc (chưa đặt cooldown).`,
+              'warn',
+            );
+            return;
+          }
+        }
+
         let res: { ok: boolean; active?: AccountView; agyActivated?: boolean; error?: string };
         const payload = activateAgy
           ? { cooldownHours, activateAgy: true, requireAgy: true, openChrome: false }
@@ -1725,7 +1878,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
         if (!res.ok || !res.active) {
           setNotice(res.error ?? 'Không còn tài khoản sẵn sàng.', 'warn');
         } else if (activateAgy && res.agyActivated) {
-          setNotice(`Đã xoay và nạp phiên agy "${res.active.alias}" vào Keychain!`, 'success');
+          setNotice(`Đã xoay & nạp phiên agy sang "${res.active.alias}" (${res.active.email})! Mở lại agy là chạy acc mới.`, 'success');
         } else {
           setNotice(`Đã xoay vòng sang "${res.active.alias}" (${res.active.email})!`, 'success');
         }
@@ -1893,21 +2046,11 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
   };
 
   const openAccountForm = (existing: AccountView | null) => {
-    const fields: FormField[] = [
-      { key: 'alias', label: 'Alias', value: existing?.alias ?? '', placeholder: 'vd: pro1', required: true },
-      { key: 'email', label: 'Email Google', value: existing?.email ?? '', placeholder: 'ten@gmail.com', required: true },
-      { key: 'display_name', label: 'Tên hiển thị', value: existing?.display_name ?? '', placeholder: 'Tuỳ chọn' },
-      { key: 'plan_tier', label: 'Gói cước', value: existing?.plan_tier ?? 'Google AI Pro', options: VALID_PLAN_TIERS },
-      { key: 'tags', label: 'Tags (dấu phẩy)', value: existing ? existing.tags.join(', ') : 'pro', placeholder: 'pro, work' },
-      { key: 'renewal_date', label: 'Ngày gia hạn', value: existing?.renewal_date ?? '', placeholder: 'YYYY-MM-DD' },
-      { key: 'proxy_url', label: 'Proxy riêng', value: existing?.proxy_url ?? '', placeholder: 'http://127.0.0.1:8080' },
-      { key: 'notes', label: 'Ghi chú', value: existing?.notes ?? '', placeholder: 'Ghi chú nội bộ' },
-    ];
     state.modal = {
       type: 'form',
       title: existing ? `Sửa tài khoản: ${existing.alias}` : 'Thêm tài khoản mới',
       editingAlias: existing?.alias ?? null,
-      fields,
+      fields: buildAccountFormFields(existing),
       cursor: 0,
       error: null,
     };
@@ -1917,25 +2060,25 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
   const submitAccountForm = async () => {
     if (state.modal?.type !== 'form') return;
     const m = state.modal;
-    const val = (k: string) => m.fields.find((f) => f.key === k)?.value.trim() ?? '';
-    const alias = val('alias');
-    const email = val('email');
-    if (!alias || !email) {
-      m.error = 'Cần nhập đầy đủ Alias và Email.';
+    const existingAcc = m.editingAlias
+      ? (state.snapshot?.accounts.find((a) => a.alias === m.editingAlias) ?? null)
+      : null;
+    const existingAliases = new Set((state.snapshot?.accounts ?? []).map((a) => a.alias.toLowerCase()));
+
+    let resolved: ReturnType<typeof resolveAccountFormPayload>;
+    try {
+      resolved = resolveAccountFormPayload({
+        fields: m.fields,
+        existing: existingAcc,
+        existingAliases,
+      });
+    } catch (err) {
+      m.error = err instanceof Error ? err.message : String(err);
       draw();
       return;
     }
 
-    const payload = {
-      alias,
-      email,
-      display_name: val('display_name'),
-      plan_tier: val('plan_tier') as PlanTier,
-      tags: val('tags').split(',').map((t) => t.trim()).filter(Boolean),
-      renewal_date: val('renewal_date') || null,
-      proxy_url: val('proxy_url') || null,
-      notes: val('notes'),
-    };
+    const { alias, email, profileMode, hasLinkedCookies: hasCookies, payload } = resolved;
 
     try {
       state.busyMessage = m.editingAlias ? `Đang cập nhật "${m.editingAlias}"...` : `Đang thêm "${alias}"...`;
@@ -1956,14 +2099,50 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
         const db = new PoolDB(paths);
         try {
           if (m.editingAlias) db.updateAccount(m.editingAlias, payload);
-          else db.createAccount(payload);
+          else db.createAccount(payload as Parameters<PoolDB['createAccount']>[0]);
         } finally {
           db.close();
         }
       }
+
+      let markedLive = false;
+      if (
+        m.editingAlias &&
+        existingAcc?.profile_mode === 'isolated' &&
+        profileMode === 'linked' &&
+        existingAcc.session_status === 'needs_login' &&
+        hasCookies
+      ) {
+        await confirmLoginForAlias(alias);
+        markedLive = true;
+      }
+
+      let autoCaptured = false;
+      const liveEmail = state.snapshot?.agyStatus?.live_email;
+      if (
+        !m.editingAlias &&
+        state.snapshot?.agyStatus?.keychain_present &&
+        state.snapshot.agyStatus.live_unknown &&
+        liveEmail &&
+        liveEmail.toLowerCase() === email.toLowerCase()
+      ) {
+        try {
+          await captureAgyForAlias(alias);
+          autoCaptured = true;
+        } catch {
+          // Non-fatal: account is still created cleanly.
+        }
+      }
+
       state.modal = null;
       state.busyMessage = null;
-      setNotice(m.editingAlias ? `Đã cập nhật "${alias}".` : `Đã thêm "${alias}" (${email}).`, 'success');
+      if (m.editingAlias) {
+        setNotice(`Đã cập nhật "${alias}".`, 'success');
+      } else if (autoCaptured) {
+        setNotice(`Đã thêm "${alias}" (${email}) và tự lưu luôn phiên agy từ Keychain!`, 'success');
+      } else {
+        setNotice(`Đã thêm "${alias}" (${email}) — nhấn [i] để Auto-Onboard hoặc login agy rồi nhấn [c].`, 'success');
+      }
       await refresh(true);
     } catch (err) {
       state.busyMessage = null;
@@ -2012,7 +2191,79 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
 
     if (modal.kind === 'import') {
       state.modal = null;
-      if (chosen.id === 'discover') {
+      if (chosen.id === 'capture-live-keychain') {
+        await runAction('Đang lưu tài khoản agy hiện tại vào pool...', async () => {
+          let liveEmail = state.snapshot?.agyStatus?.live_email ?? null;
+          if (!liveEmail) {
+            liveEmail = getLiveKeychainContext(paths).live_email;
+          }
+          if (!liveEmail) {
+            setNotice('Không đọc được email từ phiên agy trong Keychain.', 'warn');
+            return;
+          }
+          const existingAcc = (state.snapshot?.accounts ?? []).find(
+            (a) => a.email.toLowerCase() === liveEmail!.toLowerCase(),
+          );
+          let targetAlias: string;
+          if (existingAcc) {
+            targetAlias = existingAcc.alias;
+          } else {
+            const existingAliases = new Set((state.snapshot?.accounts ?? []).map((a) => a.alias.toLowerCase()));
+            targetAlias = generateUniqueAlias(liveEmail, existingAliases);
+            const rootDir = getDefaultBrowserRoots()[0].userDataDir;
+            const hasCookies = hasLinkedCookies(rootDir, 'Default');
+            const createPayload = {
+              alias: targetAlias,
+              email: liveEmail,
+              plan_tier: 'Google AI Pro' as PlanTier,
+              tags: ['pro'],
+              profile_mode: 'linked' as ProfileMode,
+              chrome_user_data_dir: rootDir,
+              chrome_profile_name: 'Default',
+              google_authuser: liveEmail,
+              initial_session_status: (hasCookies ? 'live' : 'unknown') as 'live' | 'unknown',
+              initial_session_detail: hasCookies
+                ? 'Liên kết trực tiếp Chrome (Default) — sẵn sàng dùng ngay'
+                : 'Chế độ Link (Default) — hãy mở Chrome để đăng nhập Google',
+            };
+            if (await isDaemonAlive(port)) {
+              await callDaemon(port, '/api/accounts', {
+                method: 'POST',
+                body: JSON.stringify(createPayload),
+              });
+            } else {
+              const db = new PoolDB(paths);
+              try {
+                db.createAccount(createPayload);
+              } finally {
+                db.close();
+              }
+            }
+          }
+
+          await captureAgyForAlias(targetAlias);
+          if (await isDaemonAlive(port)) {
+            await callDaemon(port, `/api/accounts/${encodeURIComponent(targetAlias)}/switch`, {
+              method: 'POST',
+              body: JSON.stringify({ openChrome: false }),
+            });
+          } else {
+            const db = new PoolDB(paths);
+            try {
+              const sw = new PoolSwitcher({ db, paths });
+              await sw.switchTo(targetAlias, { openChrome: false });
+            } finally {
+              db.close();
+            }
+          }
+          setNotice(
+            existingAcc
+              ? `Đã cập nhật phiên agy cho "${targetAlias}" (${liveEmail})!`
+              : `Đã thêm & lưu phiên agy cho "${targetAlias}" (${liveEmail}) [Link: Default]!`,
+            'success',
+          );
+        });
+      } else if (chosen.id === 'discover') {
         await runAction('Đang quét tài khoản từ Chrome / Brave...', async () => {
           const existing = state.snapshot?.accounts ?? [];
           const discovered = discoverBrowserProfiles({
@@ -2094,10 +2345,30 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
           await waitEnterOnCookedStdin();
         });
       } else if (chosen.id === 'agy-onboard') {
-        await suspendAndRun(async () => {
-          await options.runCliSubcommand(['agy-onboard']);
-          await waitEnterOnCookedStdin();
-        });
+        const accounts = state.snapshot?.accounts ?? [];
+        const hasUncaptured = accounts.some((a) => !a.agy_session?.captured);
+        if (sel && !sel.agy_session?.captured) {
+          await suspendAndRun(async () => {
+            await options.runCliSubcommand(['agy-onboard', sel.alias]);
+            await waitEnterOnCookedStdin();
+          });
+        } else if (hasUncaptured) {
+          await suspendAndRun(async () => {
+            await options.runCliSubcommand(['agy-onboard']);
+            await waitEnterOnCookedStdin();
+          });
+        } else {
+          state.modal = {
+            type: 'input',
+            kind: 'onboard-email',
+            title: 'Thêm & đăng nhập acc agy mới (Auto-Onboard)',
+            subtitle: 'Nhập email Gmail mới — TUI sẽ thêm vào pool, mở OAuth và tự lưu phiên agy.',
+            label: 'Email Google:',
+            value: '',
+            placeholder: 'ten@gmail.com',
+          };
+          draw();
+        }
       }
       return;
     }
@@ -2171,6 +2442,60 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     const sel = getSelected();
     state.modal = null;
 
+    if (modal.kind === 'onboard-email') {
+      if (!value) return;
+      let email: string;
+      try {
+        email = validateEmail(value);
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err), 'error');
+        draw();
+        return;
+      }
+      const existingAcc = (state.snapshot?.accounts ?? []).find(
+        (a) => a.email.toLowerCase() === email.toLowerCase(),
+      );
+      let targetAlias: string;
+      if (existingAcc) {
+        targetAlias = existingAcc.alias;
+      } else {
+        const existingAliases = new Set((state.snapshot?.accounts ?? []).map((a) => a.alias.toLowerCase()));
+        targetAlias = generateUniqueAlias(email, existingAliases);
+        const rootDir = getDefaultBrowserRoots()[0].userDataDir;
+        const hasCookies = hasLinkedCookies(rootDir, 'Default');
+        const createPayload = {
+          alias: targetAlias,
+          email,
+          plan_tier: 'Google AI Pro' as PlanTier,
+          tags: ['pro'],
+          profile_mode: 'linked' as ProfileMode,
+          chrome_user_data_dir: rootDir,
+          chrome_profile_name: 'Default',
+          google_authuser: email,
+          initial_session_status: (hasCookies ? 'live' : 'unknown') as 'live' | 'unknown',
+          initial_session_detail: `Liên kết trực tiếp Chrome (Default) — sẵn sàng dùng ngay`,
+        };
+        if (await isDaemonAlive(port)) {
+          await callDaemon(port, '/api/accounts', {
+            method: 'POST',
+            body: JSON.stringify(createPayload),
+          });
+        } else {
+          const db = new PoolDB(paths);
+          try {
+            db.createAccount(createPayload);
+          } finally {
+            db.close();
+          }
+        }
+      }
+      await suspendAndRun(async () => {
+        await options.runCliSubcommand(['agy-onboard', targetAlias]);
+        await waitEnterOnCookedStdin();
+      });
+      return;
+    }
+
     if (modal.kind === 'rotate') {
       const hours = Number(value || state.snapshot?.settings.default_cooldown_hours || 5);
       if (!Number.isFinite(hours) || hours < 0) {
@@ -2178,7 +2503,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
         draw();
         return;
       }
-      await doRotateNext(hours);
+      await doRotateNext(hours, true);
       return;
     }
 
@@ -2763,7 +3088,15 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
 
     if (str === 'N') {
       const defCd = state.snapshot?.settings.default_cooldown_hours ?? 5;
-      void doRotateNext(defCd, true);
+      state.modal = {
+        type: 'input',
+        kind: 'rotate',
+        title: 'Xoay sang acc agy kế tiếp (tùy chỉnh giờ Cooldown)',
+        subtitle: `Đặt cooldown cho acc hiện tại (${state.snapshot?.activeAlias ?? 'không có'}) rồi nạp acc agy sẵn sàng kế tiếp.`,
+        label: 'Số giờ cooldown cho acc hiện tại:',
+        value: String(defCd),
+      };
+      draw();
       return;
     }
 
@@ -2773,20 +3106,42 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     }
 
     if (str === 'i') {
+      const agySt = state.snapshot?.agyStatus;
+      const baseItems: MenuChoice[] = [];
+      if (agySt?.keychain_present && agySt.live_unknown && agySt.live_email) {
+        const matched = (state.snapshot?.accounts ?? []).find(
+          (a) => a.email.toLowerCase() === agySt.live_email!.toLowerCase(),
+        );
+        baseItems.push({
+          id: 'capture-live-keychain',
+          label: matched
+            ? `Lưu phiên agy đang chạy vào "${matched.alias}" (${agySt.live_email})`
+            : `Lưu ngay acc agy đang chạy (${agySt.live_email})`,
+          hint: matched ? '(agy-capture)' : '(1 chạm: thêm + lưu)',
+        });
+      }
+      const onboardTarget = sel && !sel.agy_session?.captured ? sel.alias : null;
+      baseItems.push(
+        {
+          id: 'agy-onboard',
+          label: onboardTarget
+            ? `Đăng nhập & lưu phiên agy cho "${onboardTarget}" (Auto-Onboard)`
+            : 'Thêm & đăng nhập acc agy mới (Auto-Onboard)',
+          hint: '(tự mở OAuth + lưu)',
+        },
+        { id: 'manual-emails', label: 'Nhập nhanh danh sách nhiều email', hint: '(cách nhau bởi dấu phẩy)' },
+        { id: 'clipboard', label: 'Nhập email từ Clipboard', hint: '(tự lọc mọi Gmail)' },
+        { id: 'discover', label: 'Quét tài khoản từ Chrome / Brave có sẵn', hint: '(import-chrome)' },
+        { id: 'open-signout', label: 'Mở Google SignOutOptions để copy ⌘A ⌘C', hint: '(accounts.google.com)' },
+        { id: 'login-wizard', label: 'Chạy Wizard đăng nhập Profile riêng (1/N)', hint: '(login-wizard)' },
+      );
       state.modal = {
         type: 'menu',
         kind: 'import',
-        title: 'Nhập tài khoản vào pool',
-        subtitle: 'Chọn cách nhập nhanh từ trình duyệt Chrome / Brave hoặc Clipboard',
+        title: 'Lưu nhanh / Onboard tài khoản agy',
+        subtitle: 'Nhấn [1-9] hoặc [↑/↓] + [Enter] để chọn',
         cursor: 0,
-        items: [
-          { id: 'discover', label: '1. Quét tự động Chrome / Brave', hint: '(import-chrome)' },
-          { id: 'open-signout', label: '2. Mở Google SignOutOptions để copy ⌘A ⌘C', hint: '(accounts.google.com)' },
-          { id: 'clipboard', label: '3. Nhập từ Clipboard (tự lọc mọi Gmail)', hint: '(import-clipboard)' },
-          { id: 'manual-emails', label: '4. Nhập danh sách nhiều email thủ công', hint: '(import-emails)' },
-          { id: 'login-wizard', label: '5. Chạy Wizard đăng nhập Profile riêng (1/N)', hint: '(login-wizard)' },
-          { id: 'agy-onboard', label: '6. Đăng nhập agy cho mọi acc chưa lưu (chỉ cần bấm Allow)', hint: '(agy-onboard)' },
-        ],
+        items: baseItems.map((it, idx) => ({ ...it, label: `${idx + 1}. ${it.label}` })),
       };
       draw();
       return;
@@ -2824,15 +3179,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
 
     if (str === 'n') {
       const defCd = state.snapshot?.settings.default_cooldown_hours ?? 5;
-      state.modal = {
-        type: 'input',
-        kind: 'rotate',
-        title: 'Xoay vòng sang tài khoản kế tiếp (Hết quota)',
-        subtitle: `Đặt cooldown cho acc hiện tại (${state.snapshot?.activeAlias ?? 'không có'}) rồi chọn acc sẵn sàng kế tiếp.`,
-        label: 'Số giờ cooldown cho acc hiện tại (Enter để dùng mặc định):',
-        value: String(defCd),
-      };
-      draw();
+      void doRotateNext(defCd, true);
       return;
     }
 
@@ -2844,12 +3191,12 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     }
 
     if (key.name === 'return' || str === 's') {
-      void doSwitch(sel.alias, true);
+      void doSwitch(sel.alias, false);
       return;
     }
 
     if (str === 'S') {
-      void doSwitch(sel.alias, false);
+      void doSwitch(sel.alias, true);
       return;
     }
 
@@ -2860,6 +3207,11 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
 
     if (str === 'l') {
       void doOpenChrome(sel.alias, true);
+      return;
+    }
+
+    if (str === 'm') {
+      void doConfirmLogin(sel.alias);
       return;
     }
 
@@ -2973,6 +3325,14 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
 
   draw();
   await refresh();
+  const initialAgy = state.snapshot?.agyStatus;
+  if (initialAgy?.keychain_present && initialAgy.live_unknown && initialAgy.live_email) {
+    setNotice(
+      `Phát hiện agy đang đăng nhập ${initialAgy.live_email} chưa lưu — nhấn [i] → Enter để lưu ngay vào pool!`,
+      'warn',
+    );
+    draw();
+  }
 
   const refreshTimer = setInterval(() => {
     if (!actionLock && !suspended && !state.modal) {

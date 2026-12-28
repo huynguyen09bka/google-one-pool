@@ -14,6 +14,7 @@ import {
 } from '../src/agycrypto.ts';
 import {
   extractGoogleOAuthUrl,
+  extractOAuthCode,
   onboardSingleAccount,
   waitForKeychainAccount,
 } from '../src/agy-onboard.ts';
@@ -268,6 +269,31 @@ describe('Phase 3: AES-256-GCM Encryption, Encrypted Backup, Auto-Onboard & Anal
       assert.equal(res.capture?.encrypted, true);
       assert.equal(res.oauthUrlsOpened.length, 1);
       assert.ok(openedOAuth[0].includes('client_id=onboard-test'));
+
+      // Also verify extractOAuthCode & isolated sourceSecurityRun + skipMarker capture
+      assert.equal(extractOAuthCode('  4/0AeanS0abc123  '), '4/0AeanS0abc123');
+      assert.equal(
+        extractOAuthCode('https://antigravity.google/oauth-callback?state=xyz&code=4%2F0AeanS0url&scope=email'),
+        '4/0AeanS0url',
+      );
+
+      const isolatedKc = makeFakeKeychain(blobFor('isolated-src@example.com'));
+      const masterKc = makeFakeKeychain();
+      const srcHome = mkTemp();
+      const isoAcc = db.createAccount({ alias: 'isosrc', email: 'isolated-src@example.com' });
+      const isoCap = captureAgySession(paths, isoAcc, {
+        osHome: srcHome,
+        sourceSecurityRun: isolatedKc.run,
+        securityRun: masterKc.run,
+        skipMarker: true,
+        encrypt: true,
+      });
+      assert.equal(isoCap.encrypted, true);
+      assert.equal(isoCap.detected_email, 'isolated-src@example.com');
+      const activeMarker = JSON.parse(
+        fs.readFileSync(path.join(paths.agySessionsDir, '_active.json'), 'utf8'),
+      ) as { alias: string };
+      assert.equal(activeMarker.alias, 'newpro');
 
       // Also verify waitForKeychainAccount directly
       const w = await waitForKeychainAccount({

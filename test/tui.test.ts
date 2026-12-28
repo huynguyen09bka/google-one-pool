@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { getDefaultSettings } from '../src/config.ts';
 import {
+  buildAccountFormFields,
   displayWidth,
   filterTuiAccounts,
   formatShortDuration,
   padRightWidth,
   renderTuiFrame,
+  resolveAccountFormPayload,
   stripAnsi,
   truncateWidth,
   type TuiSnapshot,
@@ -176,16 +178,60 @@ describe('TUI layout, width, filtering & modal rendering', () => {
       }
     }
 
-    // Verify help, events, and delete confirm modals render cleanly
+    // Verify help, events, form, and delete confirm modals render cleanly
+    const formFields = buildAccountFormFields(null);
     for (const modal of [
       { type: 'help', scroll: 0 } as const,
       { type: 'events', scroll: 0 } as const,
+      { type: 'form', title: 'Thêm tài khoản mới', editingAlias: null, fields: formFields, cursor: 2, error: null } as const,
       { type: 'confirm-delete', alias: 'alpha-pro-01', email: 'alpha-pro-01@example.com', isIsolated: true, purgeProfile: false } as const,
     ]) {
-      const frame = renderTuiFrame({ ...baseState, modal }, 90, 26);
+      const frame = renderTuiFrame({ ...baseState, modal }, 90, 22);
+      assert.ok(frame.length <= 22);
       for (const line of frame) {
         assert.ok(displayWidth(line) <= 90);
       }
     }
+  });
+
+  it('creates streamlined 5-field TUI form defaulting to linked Chrome and auto-generates alias', () => {
+    const newFields = buildAccountFormFields(null);
+    assert.equal(newFields.length, 5);
+    assert.equal(newFields.find((f) => f.key === 'email')?.value, '');
+    assert.equal(newFields.find((f) => f.key === 'alias')?.value, '');
+
+    newFields.find((f) => f.key === 'email')!.value = 'User.One@gmail.com';
+    const created = resolveAccountFormPayload({
+      fields: newFields,
+      existing: null,
+      existingAliases: new Set(['user-one']),
+      checkCookies: () => true,
+    });
+    assert.equal(created.alias, 'user-one-2');
+    assert.equal(created.email, 'user.one@gmail.com');
+    assert.equal(created.profileMode, 'linked');
+    assert.equal(created.payload.chrome_profile_name, 'Default');
+    assert.equal(created.payload.google_authuser, 'user.one@gmail.com');
+    assert.equal(created.payload.initial_session_status, 'live');
+
+    const braveAcc = makeAccount({
+      alias: 'brave-acc',
+      email: 'brave@gmail.com',
+      profile_mode: 'isolated',
+      chrome_user_data_dir: '/Users/test/Library/Application Support/BraveSoftware/Brave-Browser',
+      chrome_profile_name: 'Profile 1',
+    });
+    const editFields = buildAccountFormFields(braveAcc);
+    assert.equal(editFields.find((f) => f.key === 'alias')?.value, 'brave-acc');
+
+    const isolatedRes = resolveAccountFormPayload({
+      fields: editFields,
+      existing: braveAcc,
+      existingAliases: new Set(['brave-acc']),
+      checkCookies: () => false,
+    });
+    assert.equal(isolatedRes.profileMode, 'isolated');
+    assert.equal(isolatedRes.payload.chrome_user_data_dir, null);
+    assert.equal(isolatedRes.payload.chrome_profile_name, null);
   });
 });
