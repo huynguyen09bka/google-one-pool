@@ -37,6 +37,8 @@ import {
 } from './agysession.ts';
 import { computePoolAnalytics } from './analytics.ts';
 import { runCodexCli } from './codex-cli.ts';
+import { CodexPool, formatCodexState, type CodexOverview } from './codex-pool.ts';
+import { formatClock, formatCodexQuotaLine } from './quota.ts';
 import {
   discoverBrowserProfiles,
   extractEmailsFromText,
@@ -164,7 +166,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
       case 'list':
       case 'ls':
-        return await handleList(parsed.flags, paths, port, asJson);
+        return await handleList(parsed.flags, paths, port, asJson, locale);
 
       case 'show':
       case 'info':
@@ -413,6 +415,7 @@ async function handleList(
   paths: PoolPaths,
   port: number,
   asJson: boolean,
+  locale: Locale,
 ): Promise<number> {
   const q = getStrFlag(flags, 'q');
   const tag = getStrFlag(flags, 'tag');
@@ -420,6 +423,7 @@ async function handleList(
 
   let accounts: AccountView[];
   let activeAlias: string | null = null;
+  let codex: CodexOverview | null = null;
 
   if (await isDaemonAlive(port)) {
     const qs = new URLSearchParams();
@@ -430,6 +434,7 @@ async function handleList(
     const data = await callDaemon<{ accounts: AccountView[]; activeAlias: string | null }>(port, `/api/accounts${query}`);
     accounts = data.accounts;
     activeAlias = data.activeAlias;
+    codex = await callDaemon<CodexOverview>(port, '/api/codex').catch(() => null);
   } else {
     const db = new PoolDB(paths);
     try {
@@ -439,32 +444,71 @@ async function handleList(
         return db.computeAccountView(acc, running);
       });
       activeAlias = accounts.find((a) => a.is_active)?.alias ?? null;
+      const codexPool = new CodexPool({ db, paths });
+      try {
+        codex = codexPool.overview();
+      } catch {
+        codex = null;
+      } finally {
+        codexPool.close();
+      }
     } finally {
       db.close();
     }
   }
 
+  // Search/tag/status filters apply to the Google pool only; Codex rows follow the text query.
+  const codexAccounts = (codex?.accounts ?? []).filter((a) => {
+    if (status) return false;
+    if (tag) return false;
+    if (!q) return true;
+    const hay = `${a.alias} ${a.email} ${a.plan_type ?? ''}`.toLowerCase();
+    return hay.includes(q.toLowerCase());
+  });
+
   if (asJson) {
-    console.log(JSON.stringify({ activeAlias, accounts }, null, 2));
+    console.log(JSON.stringify({ activeAlias, accounts, codex: codexAccounts, codexLive: codex?.live ?? null }, null, 2));
     return 0;
   }
 
-  if (accounts.length === 0) {
+  if (accounts.length === 0 && codexAccounts.length === 0) {
     console.log('Chưa có tài khoản nào trong pool. Chạy "gpool add <alias> <email>" hoặc "gpool import-chrome" để bắt đầu.');
     return 0;
   }
 
-  const lines = accounts.map((acc) => {
-    const marker = acc.is_active ? '*' : ' ';
-    const mode = acc.profile_mode === 'linked' ? `link:${acc.chrome_profile_name ?? 'Default'}` : 'isolated';
-    const cd = acc.cooldown_remaining_ms > 0 ? `cd:${formatShortMs(acc.cooldown_remaining_ms)}` : '-';
-    const tags = acc.tags.length > 0 ? acc.tags.join(',') : '-';
-    return `${marker} ${pad(acc.alias, 14)} ${pad(acc.email, 28)} ${pad(acc.effective_state, 12)} ${pad(mode, 14)} ${pad(cd, 9)} ${tags}`;
-  });
-  console.log(
-    `  ${pad('ALIAS', 14)} ${pad('EMAIL', 28)} ${pad('TRẠNG THÁI', 12)} ${pad('CHẾ ĐỘ', 14)} ${pad('COOLDOWN', 9)} TAGS`,
-  );
-  for (const line of lines) console.log(line);
+  if (accounts.length > 0) {
+    const lines = accounts.map((acc) => {
+      const marker = acc.is_active ? '*' : ' ';
+      const mode = acc.profile_mode === 'linked' ? `link:${acc.chrome_profile_name ?? 'Default'}` : 'isolated';
+      const cd = acc.cooldown_remaining_ms > 0 ? `cd:${formatShortMs(acc.cooldown_remaining_ms)}` : '-';
+      const tags = acc.tags.length > 0 ? acc.tags.join(',') : '-';
+      const buckets = (acc.bucket_cooldowns ?? [])
+        .map((b) => `[${b.bucket}]${formatShortMs(b.remaining_ms)}→${formatClock(b.cooldown_until)}`)
+        .join(' ');
+      return `${marker} ${pad(acc.alias, 14)} ${pad(acc.email, 28)} ${pad(acc.effective_state, 12)} ${pad(mode, 14)} ${pad(cd, 9)} ${tags}${buckets ? ` ${buckets}` : ''}`;
+    });
+    console.log('=== Google One / agy ===');
+    console.log(
+      `  ${pad('ALIAS', 14)} ${pad('EMAIL', 28)} ${pad('TRẠNG THÁI', 12)} ${pad('CHẾ ĐỘ', 14)} ${pad('COOLDOWN', 9)} TAGS`,
+    );
+    for (const line of lines) console.log(line);
+  }
+
+  if (codexAccounts.length > 0) {
+    if (accounts.length > 0) console.log('');
+    console.log('=== Codex CLI (quota đã cache — "gpool codex" để đọc lại) ===');
+    console.log(
+      `  ${pad('ALIAS', 18)} ${pad('EMAIL', 28)} ${pad('PLAN', 8)} QUOTA DÙNG/CÒN/MỞ LẠI  TRẠNG THÁI`,
+    );
+    for (const a of codexAccounts) {
+      console.log(
+        `${a.is_live ? '*' : ' '} ${pad(a.alias, 18)} ${pad(a.email, 28)} ${pad(a.plan_type ?? '-', 8)} ${formatCodexQuotaLine(a, locale)}  ${formatCodexState(a, locale)}`,
+      );
+    }
+    if (codex && codex.live.status === 'unmanaged') {
+      console.log(`! Codex đang đăng nhập ${codex.live.email} chưa lưu vào pool: gpool codex capture`);
+    }
+  }
   return 0;
 }
 
@@ -504,9 +548,9 @@ async function handleShow(args: string[], paths: PoolPaths, port: number, asJson
     if (account.cooldown_remaining_ms > 0) console.log(`Cooldown còn:   ${formatShortMs(account.cooldown_remaining_ms)}`);
     if (account.bucket_cooldowns && account.bucket_cooldowns.length > 0) {
       const bList = account.bucket_cooldowns
-        .map((b) => `${b.bucket}:${formatShortMs(b.remaining_ms)}`)
+        .map((b) => `${b.bucket}: còn ${formatShortMs(b.remaining_ms)} (mở lại ${formatClock(b.cooldown_until)})`)
         .join(', ');
-      console.log(`Cooldown nhóm:  ${bList}`);
+      console.log(`Quota theo nhóm (bucket): ${bList}`);
     }
     if (account.notes) console.log(`Ghi chú:        ${account.notes}`);
     let agyInfo = account.agy_session;

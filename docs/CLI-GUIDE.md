@@ -430,7 +430,7 @@ gpool codex run -- exec "review PR" # Hết quota thì tự xoay acc và chạy 
 gpool codex run --alias work        # Mở codex bằng acc "work" mà không đổi acc mặc định
 ```
 
-Trong TUI nhấn `C`; Web Dashboard và Menu Bar có khu vực Codex riêng. MCP có `codex_status`, `codex_switch`, `codex_run`.
+Trong TUI, tài khoản Codex nằm chung bảng chính với tài khoản agy (cột LOẠI phân biệt `agy`/`Codex`): chọn hàng Codex rồi dùng `[Enter]` đổi acc, `[g]` chạy codex, `[c]` lưu acc đang login, `[l]` login lại, `[p]` đọc quota, `[x]` cooldown, `[d]` xóa; nhấn `C` để nhảy tới acc Codex đầu tiên và đọc lại quota. `gpool list` cũng hiện cả hai pool. Web Dashboard và Menu Bar có khu vực Codex riêng. MCP có `codex_status`, `codex_switch`, `codex_run`.
 
 **Cách hoạt động**
 

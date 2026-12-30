@@ -479,7 +479,7 @@ function writeBackup(liveHome: string, raw: string): void {
   fs.writeFileSync(path.join(liveHome, `auth.json.gpool-bak-${Date.now()}`), raw, { mode: 0o600 });
 }
 
-function windowLabel(mins: number | null, locale: Locale): string {
+export function windowLabel(mins: number | null, locale: Locale): string {
   if (!mins) return '?';
   if (mins === 10_080) return locale === 'en' ? 'week' : 'tuần';
   if (mins >= 1440) return `${Math.round(mins / 1440)}${locale === 'en' ? 'd' : 'n'}`;

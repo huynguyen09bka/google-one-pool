@@ -8,6 +8,7 @@ import {
   type CodexSwitchResult,
 } from './codex-pool.ts';
 import { isNonInteractiveCodexCommand, runCodexWithFailover } from './codex-runner.ts';
+import { formatCodexQuotaLine } from './quota.ts';
 import type { PoolPaths } from './config.ts';
 import { PoolDB } from './db.ts';
 import { pick } from './i18n.ts';
@@ -43,11 +44,11 @@ function printTable(overview: CodexOverview, locale: Locale): void {
     );
   } else {
     console.log(
-      `   #  ${cell('ALIAS', 16)}${cell('EMAIL', 28)}${cell('PLAN', 8)}${cell(tr('QUOTA ĐÃ DÙNG', 'QUOTA USED'), 24)}${tr('TRẠNG THÁI', 'STATUS')}`,
+      `   #  ${cell('ALIAS', 16)}${cell('EMAIL', 28)}${cell('PLAN', 8)}${tr('QUOTA DÙNG/CÒN/MỞ LẠI', 'QUOTA USED/LEFT/RESET')}  ${tr('TRẠNG THÁI', 'STATUS')}`,
     );
     for (const a of overview.accounts) {
       console.log(
-        ` ${a.is_live ? '★' : ' '} ${String(a.number).padStart(2)}  ${cell(a.alias, 16)}${cell(a.email, 28)}${cell(a.plan_type ?? '—', 8)}${cell(formatCodexUsage(a.usage, locale), 24)}${formatCodexState(a, locale)}`,
+        ` ${a.is_live ? '★' : ' '} ${String(a.number).padStart(2)}  ${cell(a.alias, 16)}${cell(a.email, 28)}${cell(a.plan_type ?? '—', 8)}${formatCodexQuotaLine(a, locale)}  ${formatCodexState(a, locale)}`,
       );
     }
   }

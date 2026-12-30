@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { getDefaultSettings } from '../src/config.ts';
+import type { CodexAccountView } from '../src/codex-pool.ts';
 import {
   buildAccountFormFields,
+  buildTuiRows,
   displayWidth,
   filterTuiAccounts,
+  filterTuiRows,
   formatShortDuration,
   padRightWidth,
   renderTuiFrame,
@@ -48,6 +51,47 @@ function makeAccount(overrides: Partial<AccountView> & { alias: string; email: s
     chrome_running: true,
     agy_session: null,
     ...overrides,
+  };
+}
+
+function makeCodex(overrides: Partial<CodexAccountView> & { alias: string }): CodexAccountView {
+  return {
+    id: 9,
+    email: `${overrides.alias}@example.com`,
+    user_id: 'user-1',
+    account_id: 'acct-1',
+    plan_type: 'team',
+    workspace_name: null,
+    subscription_until: null,
+    needs_login: false,
+    cooldown_until: null,
+    cooldown_reason: null,
+    usage: {
+      primary: { used_percent: 42, window_mins: 300, resets_at: null },
+      secondary: { used_percent: 17, window_mins: 10080, resets_at: null },
+      allowed: true,
+      reached_type: null,
+    },
+    usage_checked_at: '2026-11-22T01:00:00.000Z',
+    last_used_at: null,
+    use_count: 3,
+    created_at: '2026-11-21T00:00:00.000Z',
+    updated_at: '2026-11-22T01:00:00.000Z',
+    number: 1,
+    is_live: false,
+    state: 'ready',
+    blocked_until: null,
+    headroom_percent: 58,
+    ...overrides,
+  };
+}
+
+function makeCodexOverview(accounts: CodexAccountView[]) {
+  return {
+    accounts,
+    live_alias: accounts.find((a) => a.is_live)?.alias ?? null,
+    live: { status: (accounts.some((a) => a.is_live) ? 'managed' : 'missing') as 'managed' | 'missing', email: null },
+    next_available_at: null,
   };
 }
 
@@ -233,5 +277,85 @@ describe('TUI layout, width, filtering & modal rendering', () => {
     assert.equal(isolatedRes.profileMode, 'isolated');
     assert.equal(isolatedRes.payload.chrome_user_data_dir, null);
     assert.equal(isolatedRes.payload.chrome_profile_name, null);
+  });
+
+  it('merges agy + Codex into one unified table with kind-aware filtering and search', () => {
+    const google = [makeAccount({ alias: 'g-acc', email: 'g@example.com', effective_state: 'ready' })];
+    const codex = [
+      makeCodex({ alias: 'cx-live', is_live: true, state: 'active' }),
+      makeCodex({ alias: 'cx-cd', email: 'cd@example.com', state: 'cooldown', number: 2 }),
+      makeCodex({ alias: 'cx-need', email: 'need@example.com', state: 'needs_login', needs_login: true, number: 3 }),
+    ];
+    const snapshot = { ...makeSnapshot(google), codex: makeCodexOverview(codex) };
+
+    const rows = buildTuiRows(snapshot);
+    assert.deepEqual(
+      rows.map((r) => r.key),
+      ['agy:g-acc', 'codex:cx-live', 'codex:cx-cd', 'codex:cx-need'],
+    );
+    assert.equal(filterTuiRows(rows, 'all', '').length, 4);
+    assert.equal(filterTuiRows(rows, 'ready', '').length, 2); // google ready + codex active
+    assert.equal(filterTuiRows(rows, 'cooldown', '').length, 1);
+    assert.equal(filterTuiRows(rows, 'needs_login', '').length, 1);
+    assert.deepEqual(
+      filterTuiRows(rows, 'all', 'codex').map((r) => r.alias),
+      ['cx-live', 'cx-cd', 'cx-need'],
+    );
+    assert.deepEqual(
+      filterTuiRows(rows, 'all', 'g@example').map((r) => r.key),
+      ['agy:g-acc'],
+    );
+
+    const baseState: TuiState = {
+      snapshot,
+      selectedIndex: 1, // first Codex row
+      scrollOffset: 0,
+      filterStatus: 'all',
+      searchQuery: '',
+      searchActive: false,
+      busyMessage: null,
+      notice: null,
+      modal: null,
+    };
+    const frame = renderTuiFrame(baseState, 100, 28);
+    const plain = frame.map(stripAnsi).join('\n');
+    assert.ok(plain.includes('agy + Codex'));
+    assert.ok(plain.includes('cx-live'));
+    assert.ok(plain.includes('Codex'));
+    assert.ok(plain.includes('42%'));
+    assert.ok(plain.includes('còn 58%'));
+    assert.ok(plain.includes('█'));
+    assert.ok(plain.includes('Đổi acc Codex'));
+    for (const line of frame) {
+      assert.ok(displayWidth(line) <= 100, `Line exceeded 100 cols: ${stripAnsi(line)}`);
+    }
+
+    // agy quota line: ready google account with one bucket cooling down
+    const agySnap = {
+      ...makeSnapshot([
+        makeAccount({
+          alias: 'g-cd',
+          email: 'gcd@example.com',
+          effective_state: 'ready',
+          bucket_cooldowns: [
+            {
+              bucket: 'pro',
+              cooldown_until: new Date(Date.now() + 2 * 3_600_000).toISOString(),
+              cooldown_reason: 'quota',
+              remaining_ms: 2 * 3_600_000,
+            },
+          ],
+        }),
+      ]),
+      codex: makeCodexOverview(codex),
+    };
+    const agyFrame = renderTuiFrame({ ...baseState, snapshot: agySnap, selectedIndex: 0 }, 100, 28);
+    const agyPlain = agyFrame.map(stripAnsi).join('\n');
+    assert.ok(agyPlain.includes('Quota agy'));
+    assert.ok(agyPlain.includes('[pro] còn 2g'));
+    assert.ok(agyPlain.includes('[pro]'));
+    for (const line of agyFrame) {
+      assert.ok(displayWidth(line) <= 100, `Line exceeded 100 cols: ${stripAnsi(line)}`);
+    }
   });
 });

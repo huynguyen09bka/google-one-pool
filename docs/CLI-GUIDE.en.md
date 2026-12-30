@@ -170,7 +170,7 @@ gpool codex run -- exec "review PR" # On quota exhaustion, rotate and re-run fro
 gpool codex run --alias work        # Open codex as "work" without changing the default
 ```
 
-Press `C` in the TUI; the Web Dashboard and Menu Bar have a Codex section. MCP exposes `codex_status`, `codex_switch`, `codex_run`.
+In the TUI, Codex accounts share the main table with agy accounts (the TYPE column shows `agy`/`Codex`): select a Codex row and use `[Enter]` to switch, `[g]` to run codex, `[c]` to capture the current login, `[l]` to re-login, `[p]` to reload quota, `[x]` for cooldown, `[d]` to remove; press `C` to jump to the first Codex account and refresh quota. `gpool list` shows both pools too. The Web Dashboard and Menu Bar have a Codex section. MCP exposes `codex_status`, `codex_switch`, `codex_run`.
 
 **How it works**
 

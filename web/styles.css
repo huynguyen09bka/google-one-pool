@@ -1465,4 +1465,6 @@ textarea:focus {
 .quota-fill { height: 100%; background: var(--success); }
 .quota-fill.is-high { background: var(--warning); }
 .quota-fill.is-full { background: var(--danger); }
+.quota-checked-note { margin: 0 0 8px; }
+.quota-ready-note { margin: 2px 0 8px; color: var(--success); }
 #codex-panel { margin-bottom: 18px; }

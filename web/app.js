@@ -725,7 +725,7 @@ function createAccountCard(acc) {
     const cdText = document.createElement('span');
     cdText.dataset.cooldownUntil = acc.cooldown_until;
     cdText.dataset.cooldownReason = acc.cooldown_reason || '';
-    cdText.textContent = `Còn ${formatDurationMs(acc.cooldown_remaining_ms)}${acc.cooldown_reason ? ` — ${acc.cooldown_reason}` : ''}`;
+    cdText.textContent = `Còn ${formatDurationMs(acc.cooldown_remaining_ms)}${acc.cooldown_reason ? ` — ${acc.cooldown_reason}` : ''} · mở lại ${formatEventTimestamp(acc.cooldown_until)}`;
 
     const clearBtn = document.createElement('button');
     clearBtn.type = 'button';
@@ -748,7 +748,7 @@ function createAccountCard(acc) {
       labelSpan.dataset.cooldownUntil = b.cooldown_until;
       labelSpan.dataset.cooldownPrefix = `[${b.bucket}] `;
       labelSpan.dataset.cooldownReason = '';
-      labelSpan.textContent = `[${b.bucket}] Còn ${formatDurationMs(b.remaining_ms)}`;
+      labelSpan.textContent = `[${b.bucket}] Còn ${formatDurationMs(b.remaining_ms)} · mở lại ${formatEventTimestamp(b.cooldown_until)}`;
       pill.title = b.cooldown_reason || `Bucket ${b.bucket} cooldown đến ${b.cooldown_until}`;
       const xBtn = document.createElement('button');
       xBtn.type = 'button';
@@ -760,6 +760,15 @@ function createAccountCard(acc) {
       bRow.appendChild(pill);
     }
     card.appendChild(bRow);
+  }
+
+  const hasQuotaCooldown =
+    (acc.cooldown_until && acc.cooldown_remaining_ms > 0) || (acc.bucket_cooldowns && acc.bucket_cooldowns.length > 0);
+  if (!hasQuotaCooldown) {
+    const quotaReady = document.createElement('p');
+    quotaReady.className = 'muted-small quota-ready-note';
+    quotaReady.textContent = t('agy_quota_ready');
+    card.appendChild(quotaReady);
   }
 
   // Primary action row
@@ -1703,7 +1712,7 @@ function codexQuotaRow(win) {
   row.className = 'quota-row';
   const label = document.createElement('span');
   label.className = 'muted-small';
-  label.textContent = `${name} · ${used}%${used > 0 && resetMs > 0 ? ` · ${t('codex_resets_in', { time: formatDurationMs(resetMs) })}` : ''}`;
+  label.textContent = `${name} · ${t('codex_used_left', { used, left: 100 - used })}${used > 0 && resetMs > 0 ? ` · ${t('codex_resets_in', { time: formatDurationMs(resetMs) })} (${formatEventTimestamp(win.resets_at)})` : ''}`;
   const bar = document.createElement('div');
   bar.className = 'quota-bar';
   const fill = document.createElement('div');
@@ -1740,6 +1749,12 @@ function createCodexCard(acc) {
   const windows = [acc.usage?.primary, acc.usage?.secondary].filter(Boolean);
   if (windows.length === 0) quota.textContent = t('codex_no_quota');
   else quota.append(...windows.map(codexQuotaRow));
+  if (acc.usage_checked_at) {
+    const checked = document.createElement('p');
+    checked.className = 'muted-small quota-checked-note';
+    checked.textContent = t('codex_checked_at', { time: formatRelativeTime(acc.usage_checked_at) });
+    quota.appendChild(checked);
+  }
 
   const actions = document.createElement('div');
   actions.className = 'codex-actions';
@@ -2421,7 +2436,7 @@ function startCooldownTicker() {
       } else {
         const prefix = node.dataset.cooldownPrefix || '';
         const reason = node.dataset.cooldownReason || '';
-        node.textContent = `${prefix}Còn ${formatDurationMs(remaining)}${reason ? ` — ${reason}` : ''}`;
+        node.textContent = `${prefix}Còn ${formatDurationMs(remaining)}${reason ? ` — ${reason}` : ''} · mở lại ${formatEventTimestamp(node.dataset.cooldownUntil)}`;
       }
     }
   }, 1000);

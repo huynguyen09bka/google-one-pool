@@ -26,7 +26,7 @@ import { isAccountChromeRunning } from './chrome.ts';
 import {
   CodexPool,
   formatCodexState,
-  formatCodexUsage,
+  type CodexAccountView,
   type CodexOverview,
   type CodexState,
 } from './codex-pool.ts';
@@ -43,6 +43,15 @@ import {
 } from './config.ts';
 import { PoolDB } from './db.ts';
 import { pick } from './i18n.ts';
+import {
+  agyQuotaSummary,
+  codexWindowQuotas,
+  formatClock,
+  formatRemainingMs,
+  quotaBar,
+  quotaLevel,
+  worstCodexWindow,
+} from './quota.ts';
 import { KeepAliveScheduler } from './keepalive.ts';
 import { getLaunchAgentStatus, installLaunchAgent, uninstallLaunchAgent } from './launchagent.ts';
 import { PoolSwitcher } from './switcher.ts';
@@ -92,6 +101,77 @@ export interface TuiSnapshot {
   events: PoolEvent[];
   agyStatus: TuiAgySummary | null;
   agyLease?: AgyLeaseInfo | null;
+  /** Codex pool overview (cached quota), shown in the same table as the agy accounts. */
+  codex?: CodexOverview | null;
+}
+
+/** One row of the unified main table: a Google One (agy) account or a Codex account. */
+export type TuiRowKind = 'agy' | 'codex';
+
+export interface TuiRow {
+  kind: TuiRowKind;
+  /** `${kind}:${alias}` — aliases may collide across the two pools. */
+  key: string;
+  alias: string;
+  email: string;
+  account?: AccountView;
+  codex?: CodexAccountView;
+}
+
+export function buildTuiRows(
+  snapshot: Pick<TuiSnapshot, 'accounts' | 'codex'> | null | undefined,
+): TuiRow[] {
+  if (!snapshot) return [];
+  const rows: TuiRow[] = snapshot.accounts.map((account) => ({
+    kind: 'agy' as const,
+    key: `agy:${account.alias}`,
+    alias: account.alias,
+    email: account.email,
+    account,
+  }));
+  for (const codex of snapshot.codex?.accounts ?? []) {
+    rows.push({ kind: 'codex', key: `codex:${codex.alias}`, alias: codex.alias, email: codex.email, codex });
+  }
+  return rows;
+}
+
+/** Maps a unified row onto the TUI status filter vocabulary. */
+export function tuiRowFilterState(row: TuiRow): string {
+  if (row.kind === 'agy') return row.account?.effective_state ?? 'unknown';
+  switch (row.codex?.state) {
+    case 'active':
+    case 'ready':
+      return 'ready';
+    case 'cooldown':
+    case 'exhausted':
+      return 'cooldown';
+    case 'needs_login':
+      return 'needs_login';
+    default:
+      return 'unknown';
+  }
+}
+
+export function filterTuiRows(rows: TuiRow[], filterStatus: TuiStatusFilter, searchQuery: string): TuiRow[] {
+  const q = searchQuery.trim().toLowerCase();
+  return rows.filter((row) => {
+    const state = tuiRowFilterState(row);
+    if (filterStatus === 'ready') {
+      if (state !== 'ready' && state !== 'active') return false;
+    } else if (filterStatus === 'needs_login') {
+      if (row.kind === 'codex' ? state !== 'needs_login' : state !== 'needs_login' && state !== 'error') return false;
+    } else if (filterStatus !== 'all' && state !== filterStatus) {
+      return false;
+    }
+    if (q) {
+      const parts =
+        row.kind === 'agy'
+          ? [row.alias, row.email, row.account?.display_name ?? '', row.account?.notes ?? '', ...(row.account?.tags ?? []), 'agy', 'google']
+          : [row.alias, row.email, row.codex?.plan_type ?? '', 'codex', 'chatgpt'];
+      if (!parts.join(' ').toLowerCase().includes(q)) return false;
+    }
+    return true;
+  });
 }
 
 export interface TuiState {
@@ -123,16 +203,15 @@ export interface FormField {
 }
 
 export type TuiModal =
-  | { type: 'menu'; title: string; subtitle?: string; items: MenuChoice[]; cursor: number; kind: 'cooldown' | 'import' | 'isolate' | 'system' }
+  | { type: 'menu'; title: string; subtitle?: string; items: MenuChoice[]; cursor: number; kind: 'cooldown' | 'codex-cooldown' | 'import' | 'isolate' | 'system' }
   | { type: 'input'; title: string; subtitle?: string; label: string; value: string; placeholder?: string; kind: 'rotate' | 'cooldown-custom' | 'oauth' | 'import-emails' | 'export-file' | 'onboard-email' }
   | { type: 'form'; title: string; editingAlias: string | null; fields: FormField[]; cursor: number; error: string | null }
-  | { type: 'confirm-delete'; alias: string; email: string; isIsolated: boolean; purgeProfile: boolean }
+  | { type: 'confirm-delete'; alias: string; email: string; isIsolated: boolean; purgeProfile: boolean; kind?: 'agy' | 'codex' }
   | { type: 'confirm-force-agy'; alias: string; reason: string }
   | { type: 'events'; scroll: number }
   | { type: 'agy-status'; status: AgyStatusResult }
   | { type: 'agy-health'; report: AgyHealthReport }
   | { type: 'analytics'; report: PoolAnalyticsReport }
-  | { type: 'codex'; overview: CodexOverview; cursor: number; confirmDelete: string | null }
   | { type: 'help'; scroll: number };
 
 const USE_COLOR = !process.env.NO_COLOR;
@@ -371,7 +450,7 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
   const lines: string[] = [];
 
   // ── Header ───────────────────────────────────────────────
-  lines.push(boxTop(`Google One Pool (gpool) — agy TUI [${lang.toUpperCase()}]`, width, ANSI.blue));
+  lines.push(boxTop(`Google One Pool (gpool) — agy + Codex [${lang.toUpperCase()}]`, width, ANSI.blue));
 
   if (!snap) {
     lines.push(boxLine(paint(ANSI.yellow, tr('Đang tải dữ liệu pool...', 'Loading pool data...')), innerW, ANSI.blue));
@@ -393,14 +472,24 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
       : '';
 
   const capturedCount = snap.accounts.filter((a) => a.agy_session?.captured).length;
+  const codexAccounts = snap.codex?.accounts ?? [];
+  const codexLive = snap.codex?.live_alias ? codexAccounts.find((a) => a.alias === snap.codex!.live_alias) : undefined;
+  const codexOwner = codexLive
+    ? paint(ANSI.brightGreen + ANSI.bold, `★ Codex: ${codexLive.alias}`)
+    : snap.codex?.live.status === 'unmanaged'
+      ? paint(ANSI.yellow, `${tr('Codex chưa lưu', 'Codex unsaved')}: ${snap.codex.live.email ?? ''}`)
+      : paint(ANSI.gray, tr('○ Codex: trống', '○ Codex: none'));
+  const allRows = buildTuiRows(snap);
+  const readyCount = allRows.filter((r) => ['ready', 'active'].includes(tuiRowFilterState(r))).length;
+  const cooldownCount = allRows.filter((r) => tuiRowFilterState(r) === 'cooldown').length;
   const kpiParts = [
-    `${tr('Tổng', 'Total')}: ${paint(ANSI.bold, String(snap.summary.total))}`,
-    paint(ANSI.brightGreen, `${tr('Sẵn sàng', 'Ready')}: ${snap.summary.ready}`),
-    paint(ANSI.yellow, `Cooldown: ${snap.summary.cooldown}`),
-    paint(ANSI.cyan, `${tr('Đã lưu agy', 'agy saved')}: ${capturedCount}/${snap.summary.total}`),
+    `${tr('Tổng', 'Total')}: ${paint(ANSI.bold, String(allRows.length))} (agy ${snap.accounts.length} • Codex ${codexAccounts.length})`,
+    paint(ANSI.brightGreen, `${tr('Sẵn sàng', 'Ready')}: ${readyCount}`),
+    paint(ANSI.yellow, `Cooldown: ${cooldownCount}`),
+    paint(ANSI.cyan, `${tr('Đã lưu agy', 'agy saved')}: ${capturedCount}/${snap.accounts.length}`),
   ];
 
-  lines.push(boxLine(`${agyOwner}  │  ${daemonTag}${lockTag}`, innerW, ANSI.blue));
+  lines.push(boxLine(`${agyOwner}  │  ${codexOwner}  │  ${daemonTag}${lockTag}`, innerW, ANSI.blue));
   const filterInfo = `${tr('Lọc', 'Filter')}: ${paint(ANSI.cyan, formatFilterName(state.filterStatus, lang))}` +
     (state.searchQuery || state.searchActive
       ? `  │  ${tr('Tìm', 'Search')}: ${paint(ANSI.bold + ANSI.yellow, state.searchQuery)}${state.searchActive ? paint(ANSI.inverse, ' ') : ''}`
@@ -416,13 +505,15 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
     return lines.slice(0, height);
   }
 
-  // ── Main Account Table ───────────────────────────────────
-  const filtered = filterTuiAccounts(snap.accounts, state.filterStatus, state.searchQuery);
+  // ── Main Account Table (agy + Codex, one unified list) ───
+  const allTableRows = buildTuiRows(snap);
+  const filtered = filterTuiRows(allTableRows, state.filterStatus, state.searchQuery);
   const clampedIdx = filtered.length > 0 ? Math.max(0, Math.min(state.selectedIndex, filtered.length - 1)) : 0;
-  const selectedAcc = filtered[clampedIdx] ?? null;
+  const selectedRow = filtered[clampedIdx] ?? null;
+  const selectedAcc = selectedRow?.kind === 'agy' ? (selectedRow.account ?? null) : null;
 
-  // Reserve space: header(5) + table chrome(4) + detail(5) + notice(1) + footer(2) = 17
-  const detailLinesCount = 5;
+  // Reserve space: header(5) + table chrome(4) + detail(7: title + up to 5 lines + bottom) + notice(1) + footer(2)
+  const detailLinesCount = 7;
   const footerLinesCount = 3;
   const availableTableRows = Math.max(4, height - lines.length - detailLinesCount - footerLinesCount - 4);
 
@@ -431,38 +522,40 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
   if (clampedIdx >= scrollOffset + availableTableRows) scrollOffset = clampedIdx - availableTableRows + 1;
   scrollOffset = Math.max(0, Math.min(scrollOffset, Math.max(0, filtered.length - availableTableRows)));
 
-  // Adaptive column widths (streamlined for agy)
+  // Adaptive column widths (unified agy + Codex table)
   const prefixW = 3; // "▸★ " or "   "
-  const aliasW = width >= 110 ? 22 : 16;
+  const typeW = 7; // AGY / Codex
+  const aliasW = width >= 110 ? 20 : 15;
   const stateW = 15;
-  const agyW = 14;
-  const tagsW = width >= 115 ? 14 : 0;
-  const gaps = tagsW > 0 ? 5 : 4;
-  const emailW = Math.max(14, innerW - prefixW - aliasW - stateW - agyW - tagsW - gaps);
+  const detailW = 18;
+  const tagsW = width >= 115 ? 12 : 0;
+  const gaps = tagsW > 0 ? 6 : 5;
+  const emailW = Math.max(12, innerW - prefixW - typeW - aliasW - stateW - detailW - tagsW - gaps);
 
   const tableTitle =
-    filtered.length === snap.accounts.length
-      ? `${tr('Danh sách tài khoản', 'Accounts')} (${filtered.length})`
-      : `${tr('Danh sách tài khoản', 'Accounts')} (${filtered.length}/${snap.accounts.length})`;
+    filtered.length === allTableRows.length
+      ? `${tr('Danh sách tài khoản (agy + Codex)', 'Accounts (agy + Codex)')} (${filtered.length})`
+      : `${tr('Danh sách tài khoản (agy + Codex)', 'Accounts (agy + Codex)')} (${filtered.length}/${allTableRows.length})`;
   lines.push(boxTop(tableTitle, width, ANSI.gray));
 
   const headerCols = [
     '   ',
+    padRightWidth(paint(ANSI.bold + ANSI.gray, tr('LOẠI', 'TYPE')), typeW),
     padRightWidth(paint(ANSI.bold + ANSI.gray, 'ALIAS'), aliasW),
     padRightWidth(paint(ANSI.bold + ANSI.gray, 'EMAIL'), emailW),
     padRightWidth(paint(ANSI.bold + ANSI.gray, tr('TRẠNG THÁI', 'STATUS')), stateW),
-    padRightWidth(paint(ANSI.bold + ANSI.gray, 'AGY'), agyW),
+    padRightWidth(paint(ANSI.bold + ANSI.gray, tr('CHI TIẾT', 'DETAIL')), detailW),
   ];
-  if (tagsW > 0) headerCols.push(padRightWidth(paint(ANSI.bold + ANSI.gray, 'TAGS'), tagsW));
+  if (tagsW > 0) headerCols.push(padRightWidth(paint(ANSI.bold + ANSI.gray, 'TAGS/PLAN'), tagsW));
   lines.push(boxLine(headerCols.join(' '), innerW, ANSI.gray));
   lines.push(boxSep(width, ANSI.gray));
 
   if (filtered.length === 0) {
     const emptyMsg =
-      snap.accounts.length === 0
+      allTableRows.length === 0
         ? tr(
-            'Chưa có tài khoản nào — nhấn [+] Thêm acc hoặc [i] Lưu nhanh / Onboard agy',
-            'No accounts yet — press [+] Add account or [i] Quick save / Onboard agy',
+            'Chưa có tài khoản nào — [+] Thêm acc agy, [i] Onboard agy, hoặc gpool codex login <alias>',
+            'No accounts yet — [+] Add an agy account, [i] Onboard agy, or gpool codex login <alias>',
           )
         : tr(
             'Không có tài khoản khớp bộ lọc — nhấn [f] đổi bộ lọc hoặc [Esc] xóa tìm kiếm',
@@ -474,27 +567,72 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
     }
   } else {
     const visible = filtered.slice(scrollOffset, scrollOffset + availableTableRows);
+    const codexStateColors: Record<CodexState, string> = {
+      active: ANSI.brightGreen,
+      ready: ANSI.green,
+      exhausted: ANSI.red,
+      cooldown: ANSI.yellow,
+      needs_login: ANSI.red,
+    };
     for (let i = 0; i < availableTableRows; i += 1) {
-      const acc = visible[i];
-      if (!acc) {
+      const row = visible[i];
+      if (!row) {
         lines.push(boxLine('', innerW, ANSI.gray));
         continue;
       }
       const absIdx = scrollOffset + i;
       const isSelected = absIdx === clampedIdx;
       const cursor = isSelected ? paint(ANSI.cyan + ANSI.bold, '▸') : ' ';
-      const star = acc.is_active ? paint(ANSI.brightBlue + ANSI.bold, '★') : ' ';
+      const isLive = row.kind === 'agy' ? Boolean(row.account?.is_active) : Boolean(row.codex?.is_live);
+      const star = isLive ? paint(ANSI.brightBlue + ANSI.bold, '★') : ' ';
+      const typeCell =
+        row.kind === 'agy'
+          ? paint(ANSI.cyan, 'agy')
+          : paint(ANSI.magenta, 'Codex');
+
+      let stateCell: string;
+      let detailCell: string;
+      let tagsCell = '—';
+      if (row.kind === 'agy' && row.account) {
+        stateCell = formatStateLabel(row.account, lang);
+        const aq = agyQuotaSummary(row.account);
+        detailCell =
+          aq.buckets.length > 0
+            ? paint(
+                ANSI.yellow,
+                aq.buckets.map((b) => `[${b.bucket}] ${formatRemainingMs(b.remainingMs, lang)}`).join(' '),
+              )
+            : formatAgyCell(row.account, lang);
+        tagsCell = row.account.tags.length > 0 ? row.account.tags.map((t) => `#${t}`).join(' ') : '—';
+      } else if (row.codex) {
+        stateCell = paint(codexStateColors[row.codex.state], formatCodexState(row.codex, lang));
+        const worst = worstCodexWindow(codexWindowQuotas(row.codex.usage, lang));
+        detailCell = worst
+          ? paint(
+              quotaLevel(worst.usedPercent) === 2
+                ? ANSI.red
+                : quotaLevel(worst.usedPercent) === 1
+                  ? ANSI.yellow
+                  : ANSI.green,
+              `${quotaBar(worst.usedPercent, 8)} ${worst.usedPercent}%`,
+            )
+          : paint(ANSI.gray, '—');
+        tagsCell = row.codex.plan_type ?? '—';
+      } else {
+        stateCell = '';
+        detailCell = '';
+      }
 
       const rowParts = [
         `${cursor}${star} `,
-        padRightWidth(isSelected ? paint(ANSI.bold + ANSI.white, acc.alias) : acc.alias, aliasW),
-        padRightWidth(acc.email, emailW),
-        padRightWidth(formatStateLabel(acc, lang), stateW),
-        padRightWidth(formatAgyCell(acc, lang), agyW),
+        padRightWidth(typeCell, typeW),
+        padRightWidth(isSelected ? paint(ANSI.bold + ANSI.white, row.alias) : row.alias, aliasW),
+        padRightWidth(row.email, emailW),
+        padRightWidth(stateCell, stateW),
+        padRightWidth(detailCell, detailW),
       ];
       if (tagsW > 0) {
-        const tagStr = acc.tags.length > 0 ? acc.tags.map((t) => `#${t}`).join(' ') : '—';
-        rowParts.push(padRightWidth(paint(ANSI.gray, tagStr), tagsW));
+        rowParts.push(padRightWidth(paint(ANSI.gray, tagsCell), tagsW));
       }
       const rowText = rowParts.join(' ');
       if (isSelected && USE_COLOR) {
@@ -512,18 +650,76 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
   // ── Detail Box ───────────────────────────────────────────
   lines.push(
     boxTop(
-      selectedAcc ? `${tr('Chi tiết', 'Details')}: ${selectedAcc.alias}` : tr('Chi tiết tài khoản', 'Account details'),
+      selectedRow ? `${tr('Chi tiết', 'Details')}: ${selectedRow.alias}` : tr('Chi tiết tài khoản', 'Account details'),
       width,
       ANSI.gray,
     ),
   );
-  if (!selectedAcc) {
+  if (!selectedRow) {
     lines.push(
       boxLine(
-        paint(ANSI.gray, tr('Chọn một tài khoản để xem thông tin và đổi phiên agy.', 'Select an account to view details and switch agy.')),
+        paint(ANSI.gray, tr('Chọn một tài khoản để xem thông tin và đổi phiên.', 'Select an account to view details and switch.')),
         innerW,
       ),
     );
+    lines.push(boxLine('', innerW));
+    lines.push(boxLine('', innerW));
+    lines.push(boxLine('', innerW));
+  } else if (selectedRow.kind === 'codex' && selectedRow.codex) {
+    const cx = selectedRow.codex;
+    lines.push(
+      boxLine(
+        `${paint(ANSI.bold, cx.alias)} (${cx.email})  │  Codex ${cx.plan_type ?? '—'}  │  ${tr('Đã dùng', 'Uses')}: ${cx.use_count}`,
+        innerW,
+      ),
+    );
+    const windows = codexWindowQuotas(cx.usage, lang);
+    if (windows.length === 0) {
+      lines.push(
+        boxLine(
+          paint(ANSI.yellow, tr(`Quota: chưa đọc — nhấn [p] để đọc lại`, `Quota: not read — press [p] to reload`)),
+          innerW,
+        ),
+      );
+    } else {
+      for (const w of windows) {
+        const wColor = quotaLevel(w.usedPercent) === 2 ? ANSI.red : quotaLevel(w.usedPercent) === 1 ? ANSI.yellow : ANSI.green;
+        lines.push(
+          boxLine(
+            `${paint(ANSI.bold, w.label)}: ${paint(wColor, `${quotaBar(w.usedPercent, 16)} ${w.usedPercent}%`)} ${tr('đã dùng', 'used')} · ${tr('còn', 'left')} ${w.remainingPercent}%` +
+              (w.resetInMs !== null
+                ? `  │  ${tr('mở lại sau', 'resets in')} ${formatRemainingMs(w.resetInMs, lang)} (${formatClock(w.resetsAt)})`
+                : ''),
+            innerW,
+          ),
+        );
+      }
+    }
+    const checkedAgo = cx.usage_checked_at ? Math.max(0, Date.now() - Date.parse(cx.usage_checked_at)) : null;
+    lines.push(
+      boxLine(
+        `${tr('Trạng thái', 'Status')}: ${formatCodexState(cx, lang)}` +
+          (cx.blocked_until ? `  │  ${tr('mở lại', 'resets')} ${formatClock(cx.blocked_until)}` : '') +
+          (checkedAgo !== null
+            ? `  │  ${tr('đọc quota cách đây', 'quota read')} ${formatRemainingMs(checkedAgo, lang)}`
+            : ''),
+        innerW,
+      ),
+    );
+    lines.push(
+      boxLine(
+        paint(
+          ANSI.gray,
+          tr(
+            '[Enter/s] Đổi acc Codex  •  [g] Chạy codex  •  [c] Lưu acc đang login  •  [l] Login lại  •  [p] Đọc quota  •  [x] Cooldown  •  [d] Xóa',
+            '[Enter/s] Switch Codex  •  [g] Run codex  •  [c] Capture current login  •  [l] Re-login  •  [p] Reload quota  •  [x] Cooldown  •  [d] Remove',
+          ),
+        ),
+        innerW,
+      ),
+    );
+  } else if (!selectedAcc) {
+    lines.push(boxLine('', innerW));
     lines.push(boxLine('', innerW));
     lines.push(boxLine('', innerW));
   } else {
@@ -563,21 +759,32 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
         );
     lines.push(boxLine(`${tr('Phiên agy', 'agy session')}: ${agyDetail}`, innerW));
 
-    const extraParts: string[] = [];
-    if (selectedAcc.cooldown_remaining_ms > 0) {
-      extraParts.push(
-        paint(
-          ANSI.yellow,
-          `${tr('Cooldown còn', 'Cooldown left')} ${formatShortDuration(selectedAcc.cooldown_remaining_ms)}${selectedAcc.cooldown_reason ? ` (${selectedAcc.cooldown_reason})` : ''}`,
-        ),
+    const aq = agyQuotaSummary(selectedAcc);
+    const quotaParts: string[] = [];
+    if (aq.overallRemainingMs > 0) {
+      quotaParts.push(
+        `${tr('toàn acc còn', 'whole account')} ${formatRemainingMs(aq.overallRemainingMs, lang)} (${tr('mở lại', 'resets')} ${formatClock(aq.overallUntil)})${selectedAcc.cooldown_reason ? ` — ${selectedAcc.cooldown_reason}` : ''}`,
       );
     }
-    if (selectedAcc.bucket_cooldowns && selectedAcc.bucket_cooldowns.length > 0) {
-      const bStr = selectedAcc.bucket_cooldowns
-        .map((b) => `[${b.bucket}] ${formatShortDuration(b.remaining_ms)}`)
-        .join(', ');
-      extraParts.push(paint(ANSI.yellow, `${tr('CD nhóm', 'Buckets')}: ${bStr}`));
+    for (const b of aq.buckets) {
+      quotaParts.push(
+        `[${b.bucket}] ${tr('còn', 'left')} ${formatRemainingMs(b.remainingMs, lang)} (${tr('mở lại', 'resets')} ${formatClock(b.until)})${b.reason ? ` — ${b.reason}` : ''}`,
+      );
     }
+    lines.push(
+      boxLine(
+        `${tr('Quota agy', 'agy quota')}: ` +
+          (quotaParts.length > 0
+            ? paint(ANSI.yellow, quotaParts.join('  •  '))
+            : paint(
+                ANSI.brightGreen,
+                tr('sẵn sàng — chưa bucket nào cooldown', 'ready — no bucket cooling down'),
+              )),
+        innerW,
+      ),
+    );
+
+    const extraParts: string[] = [];
     if (selectedAcc.notes) extraParts.push(`${tr('Ghi chú', 'Notes')}: ${selectedAcc.notes}`);
     lines.push(
       boxLine(
@@ -655,25 +862,25 @@ function renderNoticeAndFooter(state: TuiState, width: number, inModal: boolean)
   const row1 = compact
     ? [
         k('↑↓', tr('Chọn', 'Nav')),
-        k('Enter/s', tr('Đổi agy', 'Switch')),
-        k('g', tr('Chạy agy', 'Run')),
+        k('Enter/s', tr('Đổi acc', 'Switch')),
+        k('g', tr('Chạy', 'Run')),
         k('n', tr('Xoay kế', 'Next')),
         k('c', tr('Lưu phiên', 'Capture')),
         k('x', 'CD'),
         k('p', 'Check'),
-        k('C', 'Codex'),
+        k('C', tr('Nhảy Codex', 'Jump Codex')),
       ].join('  ')
     : [
         k('↑↓', tr('Chọn', 'Nav')),
-        k('Enter/s', tr('Đổi agy', 'Switch agy')),
-        k('g', tr('Chạy agy', 'Run agy')),
-        k('n', tr('Xoay acc kế', 'Next agy')),
+        k('Enter/s', tr('Đổi acc (agy/Codex)', 'Switch (agy/Codex)')),
+        k('g', tr('Chạy (agy/Codex)', 'Run (agy/Codex)')),
+        k('n', tr('Xoay acc kế', 'Next account')),
         k('c', tr('Lưu phiên', 'Capture')),
         k('x', 'Cooldown'),
         k('p', 'Check'),
         k('H', tr('Sức khỏe', 'Health')),
         k('U', tr('Thống kê', 'Stats')),
-        k('C', 'Codex'),
+        k('C', tr('Nhảy tới Codex', 'Jump to Codex')),
       ].join('  ');
   const row2 = compact
     ? [
@@ -786,7 +993,9 @@ function renderModal(state: TuiState, width: number, maxBodyRows: number): strin
   if (modal.type === 'confirm-delete') {
     out.push(boxTop(`Xóa tài khoản: ${modal.alias}`, width, ANSI.red));
     out.push(boxLine(`Bạn chắc chắn muốn xóa "${paint(ANSI.bold, modal.alias)}" (${modal.email}) khỏi pool?`, innerW, ANSI.red));
-    if (modal.isIsolated) {
+    if (modal.kind === 'codex') {
+      out.push(boxLine(paint(ANSI.gray, 'Đăng nhập Codex đã lưu của acc này sẽ bị xóa; đăng nhập Codex hiện tại giữ nguyên.'), innerW, ANSI.red));
+    } else if (modal.isIsolated) {
       const box = modal.purgeProfile ? paint(ANSI.red + ANSI.bold, '[x]') : '[ ]';
       out.push(boxLine(`${box} Xóa luôn thư mục Chrome profile riêng (nhấn [Space] để bật/tắt)`, innerW, ANSI.red));
     } else {
@@ -974,84 +1183,15 @@ function renderModal(state: TuiState, width: number, maxBodyRows: number): strin
     return out;
   }
 
-  if (modal.type === 'codex') {
-    const lang: Locale = state.locale ?? state.snapshot?.settings?.language ?? 'vi';
-    const tr = (vi: string, en: string) => pick(lang, vi, en);
-    const { accounts, live } = modal.overview;
-    const colors: Record<CodexState, string> = {
-      active: ANSI.brightGreen,
-      ready: ANSI.green,
-      exhausted: ANSI.red,
-      cooldown: ANSI.yellow,
-      needs_login: ANSI.red,
-    };
-    const emailW = width >= 100 ? 28 : 0;
-    const cell = (text: string, w: number) => padRightWidth(truncateWidth(text, w - 1), w);
-
-    out.push(boxTop(tr('Codex CLI — tài khoản & quota đã dùng', 'Codex CLI — accounts & quota used'), width, ANSI.cyan));
-    if (accounts.length === 0) {
-      out.push(
-        boxLine(
-          tr('Chưa có tài khoản. Nhấn [c] để lưu acc codex đang đăng nhập.', 'No accounts yet. Press [c] to save the current codex login.'),
-          innerW,
-          ANSI.cyan,
-        ),
-      );
-    }
-    const visible = Math.max(3, maxBodyRows - 7);
-    const start = Math.max(0, Math.min(modal.cursor - visible + 1, accounts.length - visible));
-    for (let i = start; i < Math.min(accounts.length, start + visible); i += 1) {
-      const a = accounts[i];
-      const active = i === modal.cursor;
-      const row =
-        (active ? paint(ANSI.cyan + ANSI.bold, '▸') : ' ') +
-        (a.is_live ? paint(ANSI.brightGreen, '★ ') : '  ') +
-        cell(String(a.number), 3) +
-        cell(active ? paint(ANSI.bold, a.alias) : a.alias, 16) +
-        (emailW ? cell(a.email, emailW) : '') +
-        cell(formatCodexUsage(a.usage, lang), 22) +
-        paint(colors[a.state], formatCodexState(a, lang));
-      out.push(boxLine(row, innerW, ANSI.cyan));
-    }
-    out.push(boxSep(width, ANSI.cyan));
-    if (live.status === 'unmanaged') {
-      out.push(
-        boxLine(
-          paint(ANSI.yellow, `${tr('Đang đăng nhập nhưng chưa lưu', 'Signed in but not saved')}: ${live.email} — [c]`),
-          innerW,
-          ANSI.cyan,
-        ),
-      );
-    }
-    out.push(
-      boxLine(
-        modal.confirmDelete
-          ? paint(ANSI.red, tr(`Nhấn [d] lần nữa để xóa "${modal.confirmDelete}" khỏi pool.`, `Press [d] again to remove "${modal.confirmDelete}".`))
-          : paint(ANSI.gray, tr('[Enter] Đổi acc  [n] Acc nhiều quota nhất  [g] Chạy codex  [c] Lưu acc đang login', '[Enter] Switch  [n] Most quota  [g] Run codex  [c] Save current login')),
-        innerW,
-        ANSI.cyan,
-      ),
-    );
-    out.push(
-      boxLine(
-        paint(ANSI.gray, tr('[r] Đọc lại quota  [x] Gỡ cooldown  [d] Xóa  [Esc] Đóng  •  Thêm acc: gpool codex login <alias>', '[r] Reload quota  [x] Clear cooldown  [d] Remove  [Esc] Close  •  Add: gpool codex login <alias>')),
-        innerW,
-        ANSI.cyan,
-      ),
-    );
-    out.push(boxBottom(width, ANSI.cyan));
-    return out;
-  }
-
   // Help modal
   const helpEntries: Array<[string, string, string]> = [
     ['↑/↓ hoặc j/k', 'Di chuyển chọn tài khoản (1-9 nhảy nhanh)', 'gpool list'],
-    ['Enter hoặc s', 'Đổi ngay sang acc này & nạp agy vào Keychain (không mở Chrome)', 'gpool agy-activate <alias>'],
+    ['Enter hoặc s', 'Đổi ngay sang acc này (agy: nạp Keychain; Codex: đổi đăng nhập codex)', 'gpool agy-activate / codex use <alias>'],
     ['S (Shift+s)', 'Chọn (Switch) tài khoản & mở Chrome Profile', 'gpool switch <alias>'],
-    ['g', 'Nạp phiên agy & chạy trực tiếp lệnh agy CLI', 'gpool run <alias> -- agy'],
+    ['g', 'Chạy trực tiếp CLI của acc đang chọn (agy: nạp phiên rồi chạy; Codex: codex run --alias)', 'gpool run <alias> -- agy / codex run --alias <alias>'],
     ['a', 'Nạp phiên agy đã lưu vào macOS Keychain (chỉ nạp, không đổi chọn)', 'gpool agy-activate <alias>'],
-    ['c', 'Lưu phiên agy đang đăng nhập vào tài khoản', 'gpool agy-capture <alias>'],
-    ['C', 'Pool Codex CLI: quota, đổi acc, chạy codex', 'gpool codex'],
+    ['c', 'Lưu phiên đang đăng nhập vào tài khoản (agy: Keychain; Codex: đăng nhập codex hiện tại)', 'gpool agy-capture <alias> / codex capture'],
+    ['C', 'Nhảy tới acc Codex đầu tiên trong bảng chung & đọc lại quota', 'gpool codex'],
     ['A / H / U', 'Trạng thái agy / Sức khỏe + Mã hóa AES-256 / Thống kê 7 ngày', 'gpool agy-status / agy-health / stats'],
     ['n / N', 'Xoay acc (+Chrome) / Xoay nhanh agy kế tiếp & nạp Keychain', 'gpool next / agy-next'],
     ['o / l', 'Mở Chrome Profile / Mở trang đăng nhập điền sẵn email', 'gpool open / login <alias>'],
@@ -1144,7 +1284,7 @@ function openExternalUrl(url: string): void {
 
 async function fetchSnapshot(paths: PoolPaths, port: number): Promise<TuiSnapshot> {
   if (await isDaemonAlive(port)) {
-    const [accData, evData, setData] = await Promise.all([
+    const [accData, evData, setData, codexData] = await Promise.all([
       callDaemon<{
         accounts: AccountView[];
         activeAlias: string | null;
@@ -1155,6 +1295,7 @@ async function fetchSnapshot(paths: PoolPaths, port: number): Promise<TuiSnapsho
       }>(port, '/api/accounts', {}, paths),
       callDaemon<{ events: PoolEvent[] }>(port, '/api/events?limit=40', {}, paths),
       callDaemon<{ settings: DaemonSettings }>(port, '/api/settings', {}, paths),
+      callDaemon<CodexOverview>(port, '/api/codex', {}, paths).catch(() => null),
     ]);
     let agyStatus = accData.agyStatus ?? null;
     if (!agyStatus) {
@@ -1181,6 +1322,7 @@ async function fetchSnapshot(paths: PoolPaths, port: number): Promise<TuiSnapsho
       events: evData.events,
       agyStatus,
       agyLease: readAgyLease(paths),
+      codex: codexData,
     };
   }
 
@@ -1207,6 +1349,15 @@ async function fetchSnapshot(paths: PoolPaths, port: number): Promise<TuiSnapsho
       }
       return view;
     });
+    let codex: CodexOverview | null = null;
+    const codexPool = new CodexPool({ db, paths });
+    try {
+      codex = codexPool.overview();
+    } catch {
+      codex = null;
+    } finally {
+      codexPool.close();
+    }
     const active = accounts.find((a) => a.is_active) ?? null;
     return {
       daemonOnline: false,
@@ -1233,6 +1384,7 @@ async function fetchSnapshot(paths: PoolPaths, port: number): Promise<TuiSnapsho
             marker_alias: liveCtx.marker_alias,
           }
         : null,
+      codex,
     };
   } finally {
     db.close();
@@ -1539,25 +1691,28 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     state.notice = { text, kind };
   };
 
-  const getFiltered = (): AccountView[] => {
+  const getFilteredRows = (): TuiRow[] => {
     if (!state.snapshot) return [];
-    return filterTuiAccounts(state.snapshot.accounts, state.filterStatus, state.searchQuery);
+    return filterTuiRows(buildTuiRows(state.snapshot), state.filterStatus, state.searchQuery);
   };
 
-  const getSelected = (): AccountView | null => {
-    const list = getFiltered();
+  const getSelectedRow = (): TuiRow | null => {
+    const list = getFilteredRows();
     if (list.length === 0) return null;
     state.selectedIndex = Math.max(0, Math.min(state.selectedIndex, list.length - 1));
     return list[state.selectedIndex];
   };
 
+  // Google-account view of the selection (null when a Codex row is selected).
+  const getSelected = (): AccountView | null => getSelectedRow()?.account ?? null;
+
   const refresh = async (silent = false) => {
     try {
-      const prevAlias = getSelected()?.alias ?? null;
+      const prevKey = getSelectedRow()?.key ?? null;
       state.snapshot = await fetchSnapshot(paths, port);
-      const list = getFiltered();
-      if (prevAlias) {
-        const idx = list.findIndex((a) => a.alias === prevAlias);
+      const list = getFilteredRows();
+      if (prevKey) {
+        const idx = list.findIndex((r) => r.key === prevKey);
         if (idx >= 0) state.selectedIndex = idx;
       }
       state.selectedIndex = list.length > 0 ? Math.max(0, Math.min(state.selectedIndex, list.length - 1)) : 0;
@@ -1653,6 +1808,103 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     } finally {
       db.close();
     }
+  };
+
+  // ── Codex pool actions (unified table; always local, daemon only re-broadcasts) ──
+
+  const withCodex = async <T>(fn: (pool: CodexPool) => T | Promise<T>): Promise<T> => {
+    const db = new PoolDB(paths);
+    const pool = new CodexPool({ db, paths });
+    try {
+      return await fn(pool);
+    } finally {
+      pool.close();
+      db.close();
+      if (await isDaemonAlive(port)) await callDaemon(port, '/api/sync', { method: 'POST' }, paths).catch(() => {});
+    }
+  };
+
+  const codexSwitchedMsg = (alias: string, running: number) =>
+    `Codex đang dùng "${alias}".` + (running > 0 ? ' Mở lại các phiên codex đang chạy.' : '');
+
+  const doCodexUse = async (alias: string) => {
+    await runAction(`Đang đổi Codex sang "${alias}"...`, async () => {
+      const msg = await withCodex((pool) => {
+        const res = pool.use(alias);
+        return codexSwitchedMsg(res.account.alias, res.runningPids.length);
+      });
+      setNotice(msg, 'success');
+    });
+  };
+
+  const doCodexCapture = async () => {
+    await runAction('Đang lưu đăng nhập Codex hiện tại...', async () => {
+      const alias = await withCodex(async (pool) => {
+        const { account } = pool.capture();
+        await pool.refresh({ aliases: [account.alias] });
+        return account.alias;
+      });
+      setNotice(`Đã lưu "${alias}".`, 'success');
+    });
+  };
+
+  const doCodexRemove = async (alias: string) => {
+    await runAction(`Đang xóa "${alias}" khỏi pool Codex...`, async () => {
+      await withCodex((pool) => pool.remove(alias));
+      setNotice(`Đã xóa "${alias}" khỏi pool Codex.`, 'success');
+    });
+  };
+
+  const doCodexCooldown = async (alias: string, hours: number | 'clear') => {
+    await runAction(
+      hours === 'clear' ? `Đang gỡ cooldown Codex ${alias}...` : `Đang đặt cooldown Codex +${hours}h...`,
+      async () => {
+        await withCodex((pool) => {
+          if (hours === 'clear') pool.clearCooldown(alias);
+          else pool.setCooldown(alias, new Date(Date.now() + hours * 3_600_000), `Manual cooldown ${hours}h (TUI)`);
+        });
+        setNotice(
+          hours === 'clear' ? `Đã gỡ cooldown "${alias}".` : `Đã đặt cooldown +${hours}h cho "${alias}".`,
+          hours === 'clear' ? 'success' : 'warn',
+        );
+      },
+    );
+  };
+
+  const doCodexNext = async () => {
+    await runAction('Đang chọn acc Codex còn nhiều quota nhất...', async () => {
+      const msg = await withCodex(async (pool) => {
+        const res = await pool.next();
+        return codexSwitchedMsg(res.account.alias, res.runningPids.length);
+      });
+      setNotice(msg, 'success');
+    });
+  };
+
+  const doCodexRefreshQuota = async (alias?: string, maxAgeMs?: number) => {
+    await runAction('Đang đọc quota Codex...', async () => {
+      const errors = await withCodex(async (pool) => (await pool.refresh({ aliases: alias ? [alias] : undefined, maxAgeMs })).errors);
+      if (errors.length > 0) setNotice(errors.map((e) => `${e.alias}: ${e.error}`).join(' • '), 'warn');
+      else setNotice('Đã đọc lại quota Codex.', 'success');
+    });
+  };
+
+  const doLaunchCodex = async (alias: string) => {
+    await suspendAndRun(async () => {
+      process.stdin.pause();
+      await options.runCliSubcommand(['codex', 'run', '--alias', alias]);
+      await waitEnterOnCookedStdin();
+    });
+    setNotice(`Đã quay lại TUI sau khi chạy codex (${alias}).`, 'info');
+  };
+
+  const doCodexLogin = async (alias: string) => {
+    await suspendAndRun(async () => {
+      process.stdin.pause();
+      await options.runCliSubcommand(['codex', 'login', alias]);
+      await waitEnterOnCookedStdin();
+    });
+    setNotice(`Đã quay lại TUI sau khi đăng nhập Codex (${alias}).`, 'info');
   };
 
   const confirmLoginForAlias = async (alias: string) => {
@@ -2156,6 +2408,15 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     if (!chosen) return;
     const sel = getSelected();
 
+    if (modal.kind === 'codex-cooldown') {
+      state.modal = null;
+      const cx = getSelectedRow();
+      if (cx?.kind !== 'codex') return;
+      if (chosen.id === 'clear') await doCodexCooldown(cx.alias, 'clear');
+      else await doCodexCooldown(cx.alias, Number(chosen.id));
+      return;
+    }
+
     if (modal.kind === 'cooldown') {
       state.modal = null;
       if (!sel) return;
@@ -2191,7 +2452,9 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
 
     if (modal.kind === 'import') {
       state.modal = null;
-      if (chosen.id === 'capture-live-keychain') {
+      if (chosen.id === 'capture-codex-live') {
+        await doCodexCapture();
+      } else if (chosen.id === 'capture-live-keychain') {
         await runAction('Đang lưu tài khoản agy hiện tại vào pool...', async () => {
           let liveEmail = state.snapshot?.agyStatus?.live_email ?? null;
           if (!liveEmail) {
@@ -2577,109 +2840,6 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     }
   };
 
-  // ── Codex pool (always local; the daemon is only told to re-broadcast) ──
-
-  const withCodex = async <T>(fn: (pool: CodexPool) => T | Promise<T>): Promise<T> => {
-    const db = new PoolDB(paths);
-    const pool = new CodexPool({ db, paths });
-    try {
-      return await fn(pool);
-    } finally {
-      pool.close();
-      db.close();
-      if (await isDaemonAlive(port)) await callDaemon(port, '/api/sync', { method: 'POST' }, paths).catch(() => {});
-    }
-  };
-
-  const codexAction = (label: string, fn: (pool: CodexPool) => Promise<string | null>) => {
-    const cursor = state.modal?.type === 'codex' ? state.modal.cursor : 0;
-    void runAction(label, async () => {
-      await withCodex(async (pool) => {
-        const message = await fn(pool);
-        const overview = pool.overview();
-        state.modal = {
-          type: 'codex',
-          overview,
-          cursor: Math.max(0, Math.min(cursor, overview.accounts.length - 1)),
-          confirmDelete: null,
-        };
-        if (message) setNotice(message, 'success');
-      });
-    });
-  };
-
-  const openCodex = (maxAgeMs: number) => {
-    const lang: Locale = state.locale ?? state.snapshot?.settings?.language ?? 'vi';
-    codexAction(pick(lang, 'Đang đọc quota Codex...', 'Reading Codex quota...'), async (pool) => {
-      const { errors } = await pool.refresh({ maxAgeMs });
-      if (errors.length > 0) setNotice(errors.map((e) => `${e.alias}: ${e.error}`).join(' • '), 'warn');
-      return null;
-    });
-  };
-
-  const handleCodexKey = (m: Extract<TuiModal, { type: 'codex' }>, str: string, key: readline.Key) => {
-    const lang: Locale = state.locale ?? state.snapshot?.settings?.language ?? 'vi';
-    const tr = (vi: string, en: string) => pick(lang, vi, en);
-    const { accounts } = m.overview;
-    const sel = accounts[m.cursor];
-    const switched = (alias: string, running: number) =>
-      tr(`Codex đang dùng "${alias}".`, `Codex now uses "${alias}".`) +
-      (running > 0 ? tr(' Mở lại các phiên codex đang chạy.', ' Restart running codex sessions.') : '');
-
-    if (str !== 'd') m.confirmDelete = null;
-
-    if (str === 'q') {
-      state.modal = null;
-      draw();
-    } else if ((key.name === 'up' || str === 'k') && sel) {
-      m.cursor = (m.cursor - 1 + accounts.length) % accounts.length;
-      draw();
-    } else if ((key.name === 'down' || str === 'j') && sel) {
-      m.cursor = (m.cursor + 1) % accounts.length;
-      draw();
-    } else if (str === 'r') {
-      openCodex(0);
-    } else if (str === 'c') {
-      codexAction(tr('Đang lưu đăng nhập Codex...', 'Saving Codex login...'), async (pool) => {
-        const { account } = pool.capture();
-        await pool.refresh({ aliases: [account.alias] });
-        return tr(`Đã lưu "${account.alias}".`, `Saved "${account.alias}".`);
-      });
-    } else if (str === 'n') {
-      codexAction(tr('Đang chọn acc còn nhiều quota...', 'Picking the account with most quota...'), async (pool) => {
-        const res = await pool.next();
-        return switched(res.account.alias, res.runningPids.length);
-      });
-    } else if ((key.name === 'return' || str === 's') && sel) {
-      codexAction(tr(`Đang đổi sang "${sel.alias}"...`, `Switching to "${sel.alias}"...`), async (pool) => {
-        const res = pool.use(sel.alias);
-        return switched(res.account.alias, res.runningPids.length);
-      });
-    } else if (str === 'g' && sel) {
-      void suspendAndRun(async () => {
-        // Leave every keystroke to codex.
-        process.stdin.pause();
-        await options.runCliSubcommand(['codex', 'run', '--alias', sel.alias]);
-        await waitEnterOnCookedStdin();
-      }).then(() => openCodex(60_000));
-    } else if (str === 'x' && sel) {
-      codexAction(tr('Đang gỡ cooldown...', 'Clearing cooldown...'), async (pool) => {
-        pool.clearCooldown(sel.alias);
-        return tr(`Đã gỡ cooldown "${sel.alias}".`, `Cleared cooldown for "${sel.alias}".`);
-      });
-    } else if (str === 'd' && sel) {
-      if (m.confirmDelete !== sel.alias) {
-        m.confirmDelete = sel.alias;
-        draw();
-        return;
-      }
-      codexAction(tr(`Đang xóa "${sel.alias}"...`, `Removing "${sel.alias}"...`), async (pool) => {
-        pool.remove(sel.alias);
-        return tr(`Đã xóa "${sel.alias}" khỏi pool.`, `Removed "${sel.alias}" from the pool.`);
-      });
-    }
-  };
-
   // ── Keypress Handler ─────────────────────────────────────
 
   const onKeypress = (str: string, key: readline.Key) => {
@@ -2697,11 +2857,6 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
       if (key.name === 'escape') {
         state.modal = null;
         draw();
-        return;
-      }
-
-      if (m.type === 'codex') {
-        handleCodexKey(m, str, key);
         return;
       }
 
@@ -2792,9 +2947,10 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
           m.purgeProfile = !m.purgeProfile;
           draw();
         } else if (str === 'y' || str === 'Y' || key.name === 'return') {
-          const { alias, purgeProfile } = m;
+          const { alias, purgeProfile, kind } = m;
           state.modal = null;
-          void doDelete(alias, purgeProfile);
+          if (kind === 'codex') void doCodexRemove(alias);
+          else void doDelete(alias, purgeProfile);
         } else if (str === 'n' || str === 'N') {
           state.modal = null;
           draw();
@@ -2920,7 +3076,8 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     }
 
     // ── Main View Keybindings ──────────────────────────────
-    const filtered = getFiltered();
+    const filtered = getFilteredRows();
+    const selRow = getSelectedRow();
     const sel = getSelected();
 
     if (str === 'q') {
@@ -3008,7 +3165,22 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     }
 
     if (str === 'C') {
-      openCodex(60_000);
+      // Codex rows live in the main table now: refresh quota, then jump to the first one.
+      void runAction('Đang đọc quota Codex...', async () => {
+        const errors = await withCodex(async (pool) => (await pool.refresh({ maxAgeMs: 60_000 })).errors);
+        const rowsNow = filterTuiRows(buildTuiRows(state.snapshot), state.filterStatus, state.searchQuery);
+        const idx = rowsNow.findIndex((r) => r.kind === 'codex');
+        if (idx >= 0) state.selectedIndex = idx;
+        if (errors.length > 0) setNotice(errors.map((e) => `${e.alias}: ${e.error}`).join(' • '), 'warn');
+        else if (state.snapshot?.codex?.live.status === 'unmanaged') {
+          setNotice(
+            `Codex đang đăng nhập ${state.snapshot.codex.live.email} chưa lưu — nhấn [c] để lưu.`,
+            'warn',
+          );
+        } else {
+          setNotice('Đã đọc lại quota Codex.', 'success');
+        }
+      });
       return;
     }
 
@@ -3122,6 +3294,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
       }
       const onboardTarget = sel && !sel.agy_session?.captured ? sel.alias : null;
       baseItems.push(
+        { id: 'capture-codex-live', label: 'Lưu acc Codex đang đăng nhập vào pool', hint: '(codex capture)' },
         {
           id: 'agy-onboard',
           label: onboardTarget
@@ -3178,12 +3351,72 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     }
 
     if (str === 'n') {
-      const defCd = state.snapshot?.settings.default_cooldown_hours ?? 5;
-      void doRotateNext(defCd, true);
+      // Rotate within the pool of the selected row kind.
+      if (selRow?.kind === 'codex') {
+        void doCodexNext();
+      } else {
+        const defCd = state.snapshot?.settings.default_cooldown_hours ?? 5;
+        void doRotateNext(defCd, true);
+      }
       return;
     }
 
     // Account-specific actions require a selected account
+    if (!selRow) {
+      setNotice('Chưa có tài khoản nào được chọn.', 'warn');
+      draw();
+      return;
+    }
+
+    // ── Codex row actions ──
+    if (selRow.kind === 'codex') {
+      const cxAlias = selRow.alias;
+      if (key.name === 'return' || str === 's' || str === 'a') {
+        void doCodexUse(cxAlias);
+      } else if (str === 'g') {
+        void doLaunchCodex(cxAlias);
+      } else if (str === 'c') {
+        void doCodexCapture();
+      } else if (str === 'l') {
+        void doCodexLogin(cxAlias);
+      } else if (str === 'p') {
+        void doCodexRefreshQuota(cxAlias);
+      } else if (str === 'x') {
+        const defH = state.snapshot?.settings.default_cooldown_hours ?? 5;
+        state.modal = {
+          type: 'menu',
+          kind: 'codex-cooldown',
+          title: `Đặt / Gỡ Cooldown Codex cho "${cxAlias}"`,
+          subtitle: selRow.codex?.state === 'cooldown' ? 'Acc đang trong cooldown thủ công' : 'Hiện không có cooldown thủ công',
+          cursor: 0,
+          items: [
+            { id: String(defH), label: `1. +${defH} giờ (mặc định)` },
+            { id: '1', label: '2. +1 giờ' },
+            { id: '24', label: '3. +24 giờ (1 ngày)' },
+            { id: 'clear', label: '4. Gỡ cooldown (clear)' },
+          ],
+        };
+        draw();
+      } else if (str === 'd') {
+        state.modal = {
+          type: 'confirm-delete',
+          alias: cxAlias,
+          email: selRow.email,
+          isIsolated: false,
+          purgeProfile: false,
+          kind: 'codex',
+        };
+        draw();
+      } else {
+        setNotice(
+          'Acc Codex: [Enter/s] Đổi acc • [g] Chạy codex • [c] Lưu acc đang login • [l] Login lại • [p] Đọc quota • [x] Cooldown • [d] Xóa. Phím Chrome/OAuth là của acc agy.',
+          'info',
+        );
+        draw();
+      }
+      return;
+    }
+
     if (!sel) {
       setNotice('Chưa có tài khoản nào được chọn.', 'warn');
       draw();
@@ -3311,6 +3544,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
         email: sel.email,
         isIsolated: sel.profile_mode === 'isolated',
         purgeProfile: false,
+        kind: 'agy',
       };
       draw();
     }
